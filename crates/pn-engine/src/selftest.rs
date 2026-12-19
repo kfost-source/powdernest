@@ -15,12 +15,14 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 /// Expected values, recorded from the reference run of this version.
-pub const EXPECT_GENERATOR: u64 = 0;
-pub const EXPECT_MESHES: u64 = 0;
-pub const EXPECT_VOXELS: u64 = 0;
+pub const EXPECT_GENERATOR: u64 = 0x77e8_4882_a010_2bc9;
+pub const EXPECT_MESHES: u64 = 0x4676_910a_34f4_c802;
+pub const EXPECT_VOXELS: u64 = 0x7753_e523_3c08_6b50;
 /// Build height of the reference layout, in voxels.
-pub const EXPECT_HEIGHT_VOXELS: i64 = 0;
-pub const EXPECT_LAYOUT: u64 = 0;
+pub const EXPECT_HEIGHT_VOXELS: i64 = 108;
+/// Allowance for CPUs whose FFT rounds differently: one packing cell.
+pub const HEIGHT_TOLERANCE_VOXELS: i64 = 4;
+pub const EXPECT_LAYOUT: u64 = 0xbb66_cb35_6bd8_21b1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Check {
@@ -77,12 +79,12 @@ pub fn run(progress: &dyn Fn(&str)) -> SelfTestReport {
         checks.push(Check { name: name.to_string(), pass, detail, seconds: t.elapsed().as_secs_f64() });
     };
     let profile = PrinterProfile::builtin();
-    let build = [40.0, 40.0, 40.0];
+    let build = [30.0, 30.0, 30.0];
     let mut params = Params::from_profile(&profile);
     params.voxel_size_um = 100;
     params.build_volume_mm = build;
-    params.gap_linear_voxels = 10;
-    params.gap_diagonal_voxels = 10;
+    params.gap_linear_voxels = 6;
+    params.gap_diagonal_voxels = 6;
     params.seed = 20_261_219;
     params.time_budget_s = 45.0;
     params.tuning.max_rounds = Some(4);
@@ -91,8 +93,8 @@ pub fn run(progress: &dyn Fn(&str)) -> SelfTestReport {
     // 1. generator
     progress("Generating a seeded random job");
     let t = Instant::now();
-    let mut spec = GenSpec::new(params.seed, Preset::Mixed, 18, build);
-    spec.size = Some(SizeRange::AbsoluteMm { min: 3.0, max: 14.0 });
+    let mut spec = GenSpec::new(params.seed, Preset::Mixed, 70, build);
+    spec.size = Some(SizeRange::AbsoluteMm { min: 2.5, max: 9.0 });
     let parts = pn_gen::generate(&spec);
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for p in &parts {
@@ -181,14 +183,14 @@ pub fn run(progress: &dyn Fn(&str)) -> SelfTestReport {
         (Ok(a), Ok(b)) => {
             let same = a.layout == b.layout;
             let all = a.metrics.parts_placed == a.metrics.parts_requested;
-            let h_ok = a.metrics.build_height_voxels <= EXPECT_HEIGHT_VOXELS;
+            let h_ok = a.metrics.build_height_voxels <= EXPECT_HEIGHT_VOXELS + HEIGHT_TOLERANCE_VOXELS;
             let d = layout_digest(&a.layout);
             add(
                 "nesting",
                 t,
                 a.verify.pass && a.warnings.is_empty() && same && all && h_ok,
                 format!(
-                    "{} of {} placed, height {} voxels (expected at most {}), verifier {}, two runs {}, layout {} the reference ({d:#018x})",
+                    "{} of {} placed, height {} voxels (reference {}), verifier {}, two runs {}, layout {} the reference layout ({d:#018x})",
                     a.metrics.parts_placed,
                     a.metrics.parts_requested,
                     a.metrics.build_height_voxels,

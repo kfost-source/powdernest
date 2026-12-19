@@ -21,6 +21,7 @@ pub const DEPTH_BITS: u8 = 32;
 struct PaintCb {
     pipes: Arc<Pipelines>,
     list: Arc<DrawList>,
+    clip_on: bool,
 }
 
 impl egui_wgpu::CallbackTrait for PaintCb {
@@ -31,7 +32,7 @@ impl egui_wgpu::CallbackTrait for PaintCb {
         _callback_resources: &egui_wgpu::CallbackResources,
     ) {
         // egui has already set the viewport to the widget rectangle and the scissor to its clip rectangle.
-        gpu::draw(&self.pipes, &self.list, render_pass);
+        gpu::draw(&self.pipes, &self.list, self.clip_on, render_pass);
     }
 }
 
@@ -299,7 +300,7 @@ impl Viewport {
             painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(r, g, b));
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,
-                PaintCb { pipes: Arc::clone(&self.gfx.pipes), list: self.gfx.list() },
+                PaintCb { pipes: Arc::clone(&self.gfx.pipes), list: self.gfx.list(), clip_on: globals.clip_on() },
             ));
 
             // Axis letters just beyond the tips of the triad.

@@ -151,7 +151,7 @@ pub fn render_offscreen(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        gpu::draw(&gfx.pipes, &gfx.list(), &mut pass);
+        gpu::draw(&gfx.pipes, &gfx.list(), globals.clip_on(), &mut pass);
     }
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {

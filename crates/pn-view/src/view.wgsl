@@ -61,8 +61,13 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     return out;
 }
 
-@fragment
-fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+struct Shaded {
+    color: vec4<f32>,
+    // 1 if this fragment is the inside of a part seen through the cut.
+    interior: f32,
+};
+
+fn shade_part(in: MeshOut, front_facing: bool) -> Shaded {
     // Derivatives first, while control flow is still uniform.
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
@@ -78,16 +83,19 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     var base = in.color;
     if (selected) {
-        // Brighter and pulled a little towards the accent colour; the outline does the rest.
-        base = mix(base, g.accent.rgb, 0.20) * 1.20 + vec3<f32>(0.05);
+        // A lighter version of the part's own colour; the accent outline does the rest.
+        base = mix(base, vec3<f32>(1.0), 0.22) + g.accent.rgb * 0.05;
     } else if (hovered) {
-        base = base * 1.14 + vec3<f32>(0.012);
+        base = base * 1.12 + vec3<f32>(0.015);
     }
 
+    var out: Shaded;
     // With the clip plane on, a back face is the inside of a part seen through the cut:
     // flat and darker, so the cut reads as a solid section.
     if (clip_on && (front_facing == mirrored)) {
-        return vec4<f32>(encode(base * 0.30 + vec3<f32>(0.004)), 1.0);
+        out.color = vec4<f32>(encode(base * 0.30 + vec3<f32>(0.004)), 1.0);
+        out.interior = 1.0;
+        return out;
     }
 
     let to_eye = g.eye.xyz - in.world;
@@ -114,7 +122,32 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     var col = base * (hemi + key + fill);
     col = col + (base * 0.5 + vec3<f32>(0.5)) * rim * 0.10;
-    return vec4<f32>(encode(col), 1.0);
+    out.color = vec4<f32>(encode(col), 1.0);
+    out.interior = 0.0;
+    return out;
+}
+
+// Used while the clip plane is off: plain colour output, early depth test stays on.
+@fragment
+fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    return shade_part(in, front_facing).color;
+}
+
+struct ClipOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+// Used while the clip plane is on. A cut interior is pulled a hair towards the viewer, so that
+// where the floor of one part lies exactly on the top of another (stacked parts), the section
+// shows the part's own interior and not the neighbour through it.
+@fragment
+fn fs_mesh_clip(in: MeshOut, @builtin(front_facing) front_facing: bool) -> ClipOut {
+    let s = shade_part(in, front_facing);
+    var out: ClipOut;
+    out.color = s.color;
+    out.depth = max(in.pos.z - 3.0e-5 * s.interior, 0.0);
+    return out;
 }
 
 // ---------------------------------------------------------------------------------------------

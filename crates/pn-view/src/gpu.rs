@@ -38,6 +38,11 @@ pub(crate) struct Globals {
 }
 
 impl Globals {
+    /// Whether these globals enable the clip plane.
+    pub fn clip_on(&self) -> bool {
+        self.clip[1] > 0.5
+    }
+
     /// `size_px` is the viewport size in physical pixels, `scale` the pixels per point.
     pub fn new(cam: &Camera, size_px: [f32; 2], scale: f32, clip_z: Option<f32>, encode_srgb: bool) -> Globals {
         let w = size_px[0].max(1.0);
@@ -90,6 +95,8 @@ const FLAG_MIRRORED: u32 = 4;
 
 pub(crate) struct Pipelines {
     mesh: wgpu::RenderPipeline,
+    /// Parts while the clip plane is on (writes fragment depth for cut interiors).
+    mesh_clip: wgpu::RenderPipeline,
     outline: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
     /// Lines without a depth test: the faint "ghost" of the axis triad behind parts.
@@ -175,28 +182,32 @@ impl Pipelines {
             write_mask: wgpu::ColorWrites::ALL,
         })];
 
-        let mesh = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("pn-view parts"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_mesh"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(pos_layout.clone()), Some(inst_layout.clone())],
-            },
-            // No culling: with the clip plane on, back faces are the cut interiors.
-            primitive: primitive(None),
-            depth_stencil: depth(true, wgpu::CompareFunction::Less),
-            multisample,
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_mesh"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &opaque,
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let mesh_pipeline = |label: &str, fragment: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_mesh"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(pos_layout.clone()), Some(inst_layout.clone())],
+                },
+                // No culling: with the clip plane on, back faces are the cut interiors.
+                primitive: primitive(None),
+                depth_stencil: depth(true, wgpu::CompareFunction::Less),
+                multisample,
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fragment),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &opaque,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let mesh = mesh_pipeline("pn-view parts", "fs_mesh");
+        let mesh_clip = mesh_pipeline("pn-view parts (clipped)", "fs_mesh_clip");
         let outline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pn-view outline"),
             layout: Some(&pipeline_layout),
@@ -243,7 +254,7 @@ impl Pipelines {
         };
         let lines = line_pipeline("pn-view lines", wgpu::CompareFunction::LessEqual);
         let xray = line_pipeline("pn-view ghost lines", wgpu::CompareFunction::Always);
-        Pipelines { mesh, outline, lines, xray, layout, encode_srgb: !cfg.color.is_srgb() }
+        Pipelines { mesh, mesh_clip, outline, lines, xray, layout, encode_srgb: !cfg.color.is_srgb() }
     }
 }
 
@@ -381,11 +392,12 @@ pub(crate) struct DrawList {
 }
 
 /// Issue the draw calls. Viewport and scissor are whatever the caller has set.
-pub(crate) fn draw(p: &Pipelines, d: &DrawList, rp: &mut wgpu::RenderPass<'_>) {
+/// `clip_on` must say whether the globals currently enable the clip plane.
+pub(crate) fn draw(p: &Pipelines, d: &DrawList, clip_on: bool, rp: &mut wgpu::RenderPass<'_>) {
     rp.set_bind_group(0, &d.bind, &[]);
     if let Some(inst) = &d.inst {
         if !d.batches.is_empty() {
-            rp.set_pipeline(&p.mesh);
+            rp.set_pipeline(if clip_on { &p.mesh_clip } else { &p.mesh });
             rp.set_vertex_buffer(1, inst.slice(..));
             for b in &d.batches {
                 rp.set_vertex_buffer(0, b.vbuf.slice(..));
