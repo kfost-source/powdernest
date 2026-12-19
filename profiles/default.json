@@ -1,0 +1,7 @@
+{
+  "schema": "powdernest.printer-profile/1",
+  "name": "Default powder-bed machine",
+  "voxel_size_um": { "min": 10, "max": 100, "step": 1, "default": 50 },
+  "build_volume_mm": [300.0, 300.0, 300.0],
+  "max_build_volume_mm": 2000.0
+}
