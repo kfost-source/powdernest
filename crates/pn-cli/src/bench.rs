@@ -38,13 +38,13 @@ pub fn scenarios() -> Vec<Scenario> {
         s("preset-mixed", &["presets"], 150.0, 100, "mixed", 100, 12, 180.0, None),
         s("preset-large_with_filler", &["presets"], 150.0, 100, "large_with_filler", 60, 13, 180.0, None),
         s("preset-adversarial", &["presets"], 150.0, 100, "adversarial", 60, 14, 180.0, None),
-        s("tune-mixed", &["tuning"], 120.0, 100, "mixed", 90, 21, 150.0, None),
-        s("tune-many_small", &["tuning"], 120.0, 100, "many_small", 160, 22, 150.0, None),
-        s("tune-large_with_filler", &["tuning"], 120.0, 100, "large_with_filler", 50, 23, 150.0, None),
-        s("held-mixed", &["heldout"], 120.0, 100, "mixed", 90, 121, 150.0, None),
-        s("held-large_with_filler", &["heldout"], 120.0, 100, "large_with_filler", 50, 122, 150.0, None),
-        s("held-adversarial", &["heldout"], 120.0, 100, "adversarial", 50, 123, 150.0, None),
-        s("held-many_small", &["heldout"], 120.0, 100, "many_small", 160, 124, 150.0, None),
+        s("tune-mixed", &["tuning"], 100.0, 100, "mixed", 90, 21, 120.0, None),
+        s("tune-many_small", &["tuning"], 100.0, 100, "many_small", 260, 22, 120.0, None),
+        s("tune-large_with_filler", &["tuning"], 100.0, 100, "large_with_filler", 60, 23, 120.0, None),
+        s("held-mixed", &["heldout"], 100.0, 100, "mixed", 90, 121, 120.0, None),
+        s("held-large_with_filler", &["heldout"], 100.0, 100, "large_with_filler", 60, 122, 120.0, None),
+        s("held-adversarial", &["heldout"], 100.0, 100, "adversarial", 50, 123, 120.0, None),
+        s("held-many_small", &["heldout"], 100.0, 100, "many_small", 260, 124, 120.0, None),
     ]
 }
 
