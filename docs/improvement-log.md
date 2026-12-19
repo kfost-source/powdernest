@@ -24,3 +24,22 @@ These were fixed while the first complete version was being built. They are reco
 
 ## Baseline: first complete version (`baseline-v0`)
 
+Commit `baseline-v0`. Three runs each, 6 threads on the performance cores, idle power 25.3 W. Full tables: `docs/bench/v0-sets.md`, `docs/bench/v0-reference.md`. Every run passed the verifier with nothing withdrawn, and the three runs of each scenario produced the identical layout.
+
+| Scenario | Set | Placed | Height mm | Density % | Wall s | CPU s | Peak GB | Energy J | Stopped by |
+|---|---|---|---|---|---|---|---|---|---|
+| tune-mixed | tuning | 220/220 | 44.00 | 27.87 | 62.5 [62.5–62.6] | 254.9 | 0.65 | 3758 [3606–3869] | time budget |
+| tune-many_small | tuning | 300/300 | 10.60 | 4.27 | 29.7 [29.6–29.8] | 101.8 | 0.52 | 1597 [1596–1645] | converged |
+| tune-large_with_filler | tuning | 150/150 | 37.70 | 21.72 | 8.5 [8.4–8.6] | 29.9 | 0.56 | 492 [451–515] | converged |
+| held-mixed | held-out | 382/382 | 55.90 | 21.51 | 64.9 [64.8–65.0] | 269.0 | 0.72 | 3907 [3903–3942] | time budget |
+| held-many_small | held-out | 300/300 | 10.10 | 5.47 | 54.5 [54.5–55.1] | 177.8 | 0.52 | 2877 [2870–2967] | converged |
+| held-large_with_filler | held-out | 150/150 | 20.60 | 19.16 | 5.8 [5.8–5.9] | 21.6 | 0.56 | 326 [325–336] | converged |
+| held-adversarial | held-out | 32/32 | 32.20 | 12.42 | 5.2 [5.2–5.3] | 17.2 | 0.54 | 274 [255–295] | converged |
+| **reference** | headline | 200/200 | 88.20 | 46.69 | 91.3 [91.1–91.7] | 395.3 | 1.43 | **5452 [5371–5454]** | converged |
+
+Run-to-run spread: under 1% for wall time, about 2% for energy (up to 8% on the shortest runs), none for layout quality. Two scenarios (`tune-mixed`, `held-mixed`) hit the search's share of their 120 s budget, so for them time is fixed and any speed-up shows as better layouts instead.
+
+The first scenario definitions were replaced before this baseline was taken: with a fixed part count in a 100 mm cube the jobs were so sparse that build height was set by the single tallest part and both packers scored the same. The scenarios above are dense enough to need several layers.
+
+## Iterations
+

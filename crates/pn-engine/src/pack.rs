@@ -495,14 +495,103 @@ enum Found {
     NotRemovable,
 }
 
+/// Candidate placements, best first: (score, orientation index, grid index,
+/// escape direction).
+struct Candidates {
+    list: Vec<(f32, usize, u32, u8)>,
+    /// Some free position was rejected because the part could not leave it.
+    trapped: bool,
+}
+
 /// Find the best position and orientation for a part among `cands`.
 /// `noise` = (seed, amplitude) perturbs the scores to diversify the search.
 fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>) -> Found {
+    let c = candidates(st, cands, ctx, noise, ctx.keep_per_orientation);
+    let g = st.g;
+    for (_, ci, gi, esc) in c.list {
+        let gi = gi as usize;
+        let q = [(gi % g[0]) as u16, ((gi / g[0]) % g[1]) as u16, (gi / (g[0] * g[1])) as u16];
+        if st.free_exact(&cands[ci], q) {
+            return Found::At(ci, q, esc);
+        }
+    }
+    if c.trapped {
+        Found::NotRemovable
+    } else {
+        Found::NoSpace
+    }
+}
+
+/// Place a run of instances of the same part. With `max_batch > 1` several
+/// copies are placed from one evaluation of the placement maps: candidates
+/// are taken best first and each is re-checked exactly against the parts
+/// placed since the maps were computed.
+#[allow(clippy::too_many_arguments)]
+fn place_batch(st: &mut State, insts: &[u32], cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>, max_batch: usize, reasons: &mut HashMap<u32, UnplacedReason>, stop: &dyn Fn() -> bool) -> usize {
+    let g = st.g;
+    let mut next = 0usize;
+    while next < insts.len() {
+        if stop() {
+            break;
+        }
+        let m = (insts.len() - next).min(max_batch.max(1));
+        if m == 1 {
+            match find_place(st, cands, ctx, noise) {
+                Found::At(ci, q, esc) => st.place(insts[next], &cands[ci], q, esc),
+                Found::NoSpace => {
+                    reasons.insert(insts[next], UnplacedReason::NoSpace);
+                }
+                Found::NotRemovable => {
+                    reasons.insert(insts[next], UnplacedReason::NotRemovable);
+                }
+            }
+            next += 1;
+            continue;
+        }
+        let keep = (ctx.keep_per_orientation * 4 * m).min(4096);
+        let c = candidates(st, cands, ctx, noise, keep);
+        let mut placed_now = 0usize;
+        for (_, ci, gi, esc) in c.list {
+            if placed_now == m {
+                break;
+            }
+            let gi = gi as usize;
+            let q = [(gi % g[0]) as u16, ((gi / g[0]) % g[1]) as u16, (gi / (g[0] * g[1])) as u16];
+            let cp = &cands[ci];
+            if !st.free_exact(cp, q) {
+                continue;
+            }
+            // the escape direction was found before the earlier copies of
+            // this batch were placed: find it again
+            let esc = if placed_now == 0 {
+                esc
+            } else {
+                match st.escape(cp, q) {
+                    Some(e) => e,
+                    None => continue,
+                }
+            };
+            st.place(insts[next], cp, q, esc);
+            next += 1;
+            placed_now += 1;
+        }
+        if placed_now == 0 {
+            let reason = if c.trapped { UnplacedReason::NotRemovable } else { UnplacedReason::NoSpace };
+            for &i in &insts[next..] {
+                reasons.insert(i, reason);
+            }
+            next = insts.len();
+        }
+    }
+    next
+}
+
+fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>, keep_n: usize) -> Candidates {
     let g = st.g;
     let htop = st.height();
     let fitting: Vec<usize> = (0..cands.len()).filter(|&i| (0..3).all(|a| cands[i].dims[a] <= g[a])).collect();
     if fitting.is_empty() {
-        return Found::NoSpace;
+        return Candidates { list: Vec::new(), trapped: false };
     }
     let r = cands[fitting[0]].r;
     let pzmax = fitting.iter().map(|&i| cands[i].dims[2]).max().unwrap();
@@ -530,7 +619,6 @@ fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
     drop(kind);
     drop(phi);
 
-    let keep_n = ctx.keep_per_orientation;
     let zterm = |top: usize| -> f32 {
         let hf = top as f32 / g[2] as f32;
         ctx.p_height * hf * hf * hf + ctx.w_growth * (top as f32 - htop as f32).max(0.0)
@@ -653,22 +741,10 @@ fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
             .collect()
     };
 
-    let saw_trapped = per.iter().any(|p| p.1);
-    let mut all: Vec<(f32, usize, u32, u8)> = per.into_iter().flat_map(|p| p.0).collect();
-    all.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.1.cmp(&r.1)).then(l.2.cmp(&r.2)));
-    for (_, ci, gi, esc) in all {
-        let gi = gi as usize;
-        let q = [(gi % g[0]) as u16, ((gi / g[0]) % g[1]) as u16, (gi / (g[0] * g[1])) as u16];
-        let cp = &cands[ci];
-        if st.free_exact(cp, q) {
-            return Found::At(ci, q, esc);
-        }
-    }
-    if saw_trapped {
-        Found::NotRemovable
-    } else {
-        Found::NoSpace
-    }
+    let trapped = per.iter().any(|p| p.1);
+    let mut list: Vec<(f32, usize, u32, u8)> = per.into_iter().flat_map(|p| p.0).collect();
+    list.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.1.cmp(&r.1)).then(l.2.cmp(&r.2)));
+    Candidates { list, trapped }
 }
 
 /// The objective, in the order of the brief (decision 3 for the third term).
@@ -786,7 +862,10 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
 
     // ---- construction ------------------------------------------------------
     let mut interrupted = false;
-    for (n, &inst) in order.iter().enumerate() {
+    let max_batch = params.tuning.batch_copies.max(1) as usize;
+    let part_of = |i: u32| prep.instances[i as usize].0 as usize;
+    let mut n = 0usize;
+    while n < order.len() {
         if ctl.cancelled() || ctl.elapsed() > search_deadline {
             interrupted = true;
             stop = if ctl.cancelled() { StopReason::Cancelled } else { StopReason::TimeBudget };
@@ -795,18 +874,20 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
             }
             break;
         }
-        let part = prep.instances[inst as usize].0 as usize;
-        match find_place(&st, &cands[part], &ctx, None) {
-            Found::At(ci, q, esc) => st.place(inst, &cands[part][ci], q, esc),
-            Found::NoSpace => {
-                reasons.insert(inst, UnplacedReason::NoSpace);
-            }
-            Found::NotRemovable => {
-                reasons.insert(inst, UnplacedReason::NotRemovable);
-            }
+        // a run of copies of the same part
+        let part = part_of(order[n]);
+        let mut end = n + 1;
+        while end < order.len() && end - n < max_batch && part_of(order[end]) == part {
+            end += 1;
         }
+        let stopper = || ctl.cancelled() || ctl.elapsed() > search_deadline;
+        let done = place_batch(&mut st, &order[n..end], &cands[part], &ctx, None, max_batch, &mut reasons, &stopper);
+        if done == 0 && !stopper() {
+            n += 1; // defensive: place_batch always advances unless stopped
+        }
+        n += done;
         let (placed, h, dens) = live(&st);
-        ctl.report(Stage::Pack, 0.05 + 0.45 * (n + 1) as f32 / total as f32, "Placing parts", placed, h, dens, 0);
+        ctl.report(Stage::Pack, 0.05 + 0.45 * n as f32 / total as f32, "Placing parts", placed, h, dens, 0);
     }
     rounds += 1;
 
@@ -870,21 +951,25 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
             keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
             let noise = Some((rng.next(), params.tuning.noise));
             let mut aborted = false;
-            for (_, _, inst) in keyed {
+            let list: Vec<u32> = keyed.iter().map(|k| k.2).collect();
+            let mut i = 0usize;
+            while i < list.len() {
                 if ctl.cancelled() || ctl.elapsed() > search_deadline {
                     aborted = true;
                     break;
                 }
-                let part = prep.instances[inst as usize].0 as usize;
-                match find_place(&st, &cands[part], &ctx, noise) {
-                    Found::At(ci, q, esc) => st.place(inst, &cands[part][ci], q, esc),
-                    Found::NoSpace => {
-                        reasons.insert(inst, UnplacedReason::NoSpace);
-                    }
-                    Found::NotRemovable => {
-                        reasons.insert(inst, UnplacedReason::NotRemovable);
-                    }
+                let part = part_of(list[i]);
+                let mut end = i + 1;
+                while end < list.len() && end - i < max_batch && part_of(list[end]) == part {
+                    end += 1;
                 }
+                let stopper = || ctl.cancelled() || ctl.elapsed() > search_deadline;
+                let done = place_batch(&mut st, &list[i..end], &cands[part], &ctx, noise, max_batch, &mut reasons, &stopper);
+                if done < end - i {
+                    aborted = true;
+                    break;
+                }
+                i = end;
             }
             if aborted {
                 st = snapshot;

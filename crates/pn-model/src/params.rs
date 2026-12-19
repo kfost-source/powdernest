@@ -72,6 +72,9 @@ pub struct SearchTuning {
     pub search_time_share: f32,
     /// Budget for cached part spectra, in MiB.
     pub spectrum_cache_mb: u32,
+    /// Largest number of copies of one part placed from a single evaluation
+    /// of the placement maps (1 = evaluate afresh for every copy).
+    pub batch_copies: u32,
 }
 
 impl Default for SearchTuning {
@@ -93,6 +96,7 @@ impl Default for SearchTuning {
             noise: 0.35,
             search_time_share: 0.5,
             spectrum_cache_mb: 384,
+            batch_copies: 1,
         }
     }
 }
@@ -119,6 +123,7 @@ impl SearchTuning {
             "noise" => self.noise = p(name, value)?,
             "search_time_share" => self.search_time_share = p(name, value)?,
             "spectrum_cache_mb" => self.spectrum_cache_mb = p(name, value)?,
+            "batch_copies" => self.batch_copies = p(name, value)?,
             _ => return Err(format!("--tune: unknown name '{name}'")),
         }
         Ok(())

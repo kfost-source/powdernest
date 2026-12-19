@@ -348,27 +348,41 @@ pub fn verify(job: &Job, params: &Params, layout: &Layout, opts: &VerifyOptions)
     let t0 = Instant::now();
     if rep.spacing_ok && opts.measure_gaps && !cancelled() {
         let extra = opts.gap_search_extra as i64;
-        let near = spacing::candidate_pairs(&insts, gl.max(gd) + extra + 1);
-        let hit = |e: Element| -> bool {
-            near.par_iter().any(|&(i, j)| !cancelled() && spacing::pair_hits(&insts[i], &insts[j], e))
+        let mut near = spacing::candidate_pairs(&insts, gl.max(gd) + extra + 1);
+        // Closest bounding boxes first: once a small distance is known,
+        // every later pair only has to be tested at a smaller radius.
+        let box_gap = |&(i, j): &(usize, usize)| -> i64 {
+            let (a, b) = (&insts[i], &insts[j]);
+            (0..3).map(|k| (a.lo()[k] - b.hi()[k]).max(b.lo()[k] - a.hi()[k]).max(0)).max().unwrap_or(0)
         };
-        // Smallest radius r in (g, g+extra+1] at which the element hits;
-        // the achieved gap is r - 1.
-        let search = |g: i64, mk: &dyn Fn(i64) -> Element| -> Option<u32> {
+        near.sort_by_key(|p| (box_gap(p), p.0, p.1));
+        // Smallest radius r in (g, g+extra+1] at which the element hits any
+        // pair; the achieved gap is r - 1. One sweep: each pair is tested
+        // just below the best radius known so far and, if it hits, bisected.
+        let search = |g: i64, mk: &(dyn Fn(i64) -> Element + Sync)| -> Option<u32> {
             let top = g + extra + 1;
-            if !hit(mk(top)) {
-                return None;
-            }
-            let (mut lo, mut hi) = (g, top); // no hit at lo, hit at hi
-            while hi - lo > 1 {
-                let mid = (lo + hi) / 2;
-                if hit(mk(mid)) {
-                    hi = mid;
-                } else {
-                    lo = mid;
+            let best = std::sync::atomic::AtomicI64::new(top + 1);
+            near.par_iter().for_each(|&(i, j)| {
+                if cancelled() {
+                    return;
                 }
-            }
-            Some((hi - 1) as u32)
+                let limit = (best.load(Ordering::Relaxed) - 1).min(top);
+                if limit <= g || !spacing::pair_hits(&insts[i], &insts[j], mk(limit)) {
+                    return;
+                }
+                let (mut lo, mut hi) = (g, limit); // no hit at lo, hit at hi
+                while hi - lo > 1 {
+                    let mid = (lo + hi) / 2;
+                    if spacing::pair_hits(&insts[i], &insts[j], mk(mid)) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                best.fetch_min(hi, Ordering::Relaxed);
+            });
+            let b = best.load(Ordering::Relaxed);
+            (b <= top).then(|| (b - 1) as u32)
         };
         rep.min_gap_linear = search(gl, &|r| Element { overlap: false, lin: r, diag: 0 });
         rep.min_gap_diagonal = search(gd, &|r| Element { overlap: false, lin: 0, diag: r });
