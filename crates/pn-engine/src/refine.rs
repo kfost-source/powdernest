@@ -1,11 +1,404 @@
-//! Print-resolution refinement (placeholder until milestone 4: placements
-//! pass through unchanged).
+//! Refinement: tighten the coarse layout toward the requested spacing.
+//!
+//! The search leaves parts on packing cells of `k` voxels, so gaps are wider
+//! than requested. Here each part is slid toward the floor in whole voxels
+//! until its keep-out zone meets a neighbour, on a chain of ever finer cell
+//! sizes `m` that each divide the one before (k/p, …, 1). On a level every
+//! translation is a multiple of `m`, so all parts share one lattice and the
+//! conservative keep-out test of `rule.rs` applies unchanged; because the
+//! lattices are nested, a layout valid on one level is valid on the next.
+//!
+//! Only a part's downward-exposed cells are tested at each one-cell step:
+//! if the previous step was valid, any new contact must involve a cell the
+//! step has just entered.
+//!
+//! Removability is preserved. Only parts whose escape direction is +Z are
+//! moved, and only along Z by a slide that is collision-free at every step,
+//! so "no earlier part above me in any shared column" stays true for every
+//! pair; parts that escape sideways are left alone and nothing may slide
+//! into their escape path.
 
+use crate::bits::Bits3;
 use crate::pack::Geometry;
-use crate::pipeline::Control;
+use crate::pipeline::{Control, Stage};
 use crate::prep::Prepared;
+use crate::rule::{CoarseElement, LinearDiagonalRule, SpacingRule};
+use crate::vox::{Solid, Surface};
 use pn_model::Placement;
+use rayon::prelude::*;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
-pub fn run(_prep: &Prepared, _geo: &Geometry, placements: Vec<Placement>, _ctl: &Control) -> Vec<Placement> {
-    placements
+/// A placed part handed over by the packer, in placement order.
+pub struct RItem {
+    pub placement: Placement,
+    /// Escape direction index: 0 +Z, 1 +X, 2 -X, 3 +Y, 4 -Y, 5 -Z.
+    pub escape: u8,
+}
+
+/// What refinement achieved, for the report.
+#[derive(Clone, Debug, Default)]
+pub struct RefineStats {
+    /// Cell size of the finest level that completed (1 = print resolution);
+    /// 0 if no level ran.
+    pub finest_level_voxels: i64,
+    pub levels_planned: Vec<i64>,
+    pub moved_parts: usize,
+    pub total_drop_voxels: i64,
+    pub stopped_by_time: bool,
+}
+
+struct It {
+    part: u32,
+    rot: u16,
+    esc: u8,
+    t: [i64; 3],
+    dims: [i64; 3],
+    solid: Arc<Solid>,
+}
+
+/// Successive cell sizes below `k`, each dividing the previous, ending at 1.
+pub fn level_chain(k: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut m = k;
+    while m > 1 {
+        let p = (2..=m).find(|p| m % p == 0).unwrap();
+        m /= p;
+        out.push(m);
+    }
+    out
+}
+
+const TILE: i64 = 64;
+/// Largest whole-part grid (cells) voxelized in one piece for skin extraction.
+const WHOLE_LIMIT: i64 = 48_000_000;
+
+struct SkinTile {
+    /// Tile origin in the part's cell lattice.
+    o: [i64; 3],
+    skin: Bits3,
+}
+
+/// Downward-exposed cells (occupied, with an empty cell directly below) of a
+/// part at cell size `m` voxels, split into tiles.
+fn skin_tiles(it: &It, cell_nm: i64, base: &mut Option<(i64, Bits3)>, m: i64) -> Vec<SkinTile> {
+    let dm = it.solid.dims(cell_nm);
+    let mut out = Vec::new();
+    let mut push_from = |w: &Bits3, o: [i64; 3], lower: i64| {
+        // `w` holds occupancy with `lower` extra layers below the tile.
+        let d = [w.dims[0], w.dims[1], w.dims[2] - lower as usize];
+        let mut skin = Bits3::new(d);
+        let mut any = false;
+        for z in 0..d[2] {
+            for y in 0..d[1] {
+                let a = w.row(y, z + lower as usize);
+                let s = skin.row(y, z);
+                for i in 0..w.wpr {
+                    let below = if z + lower as usize == 0 { 0 } else { w.d[w.row(y, z + lower as usize - 1) + i] };
+                    let v = w.d[a + i] & !below;
+                    skin.d[s + i] = v;
+                    any |= v != 0;
+                }
+            }
+        }
+        if any {
+            out.push(SkinTile { o, skin });
+        }
+    };
+    if dm[0] * dm[1] * dm[2] <= WHOLE_LIMIT {
+        let whole = it.solid.voxelize_all(cell_nm);
+        let mut tz = 0;
+        while tz < dm[2] {
+            let mut ty = 0;
+            while ty < dm[1] {
+                let mut tx = 0;
+                while tx < dm[0] {
+                    let lower = if tz > 0 { 1 } else { 0 };
+                    let d = [(dm[0] - tx).min(TILE) as usize, (dm[1] - ty).min(TILE) as usize, ((dm[2] - tz).min(TILE) + lower) as usize];
+                    let mut w = Bits3::new(d);
+                    w.or_from(&whole, [-(tx as isize), -(ty as isize), -((tz - lower) as isize)]);
+                    if w.any() {
+                        push_from(&w, [tx, ty, tz], lower);
+                    }
+                    tx += TILE;
+                }
+                ty += TILE;
+            }
+            tz += TILE;
+        }
+        return out;
+    }
+    // Large grid: only tiles that can hold downward-facing surface, found
+    // from a coarser voxelization of the downward-facing triangles.
+    if base.is_none() {
+        let mut f = 2;
+        while (dm[0] / f + 1) * (dm[1] / f + 1) * (dm[2] / f + 1) > WHOLE_LIMIT / 8 {
+            f += 1;
+        }
+        let bc = cell_nm * f;
+        let bd = it.solid.dims(bc);
+        let (_, surf) = it.solid.voxelize_ex(bc, [0, 0, 0], [bd[0] as usize, bd[1] as usize, bd[2] as usize], Surface::Down);
+        *base = Some((f * m, surf.unwrap()));
+    }
+    let (bm, surf) = base.as_ref().unwrap();
+    let f = bm / m; // fine cells per base cell
+    let mut tiles: BTreeSet<[i64; 3]> = BTreeSet::new();
+    surf.for_each(|x, y, z| {
+        // the base cell and the one above it
+        for dz in 0..2i64 {
+            let lo = [x as i64 * f, y as i64 * f, (z as i64 + dz) * f];
+            for tz in lo[2] / TILE..=(lo[2] + f - 1) / TILE {
+                for ty in lo[1] / TILE..=(lo[1] + f - 1) / TILE {
+                    for tx in lo[0] / TILE..=(lo[0] + f - 1) / TILE {
+                        if tx * TILE < dm[0] && ty * TILE < dm[1] && tz * TILE < dm[2] {
+                            tiles.insert([tz, ty, tx]);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let tiles: Vec<[i64; 3]> = tiles.into_iter().collect();
+    let made: Vec<Option<SkinTile>> = tiles
+        .par_iter()
+        .map(|t| {
+            let o = [t[2] * TILE, t[1] * TILE, t[0] * TILE];
+            let lower = if o[2] > 0 { 1 } else { 0 };
+            let d = [(dm[0] - o[0]).min(TILE) as usize, (dm[1] - o[1]).min(TILE) as usize, ((dm[2] - o[2]).min(TILE) + lower) as usize];
+            let w = it.solid.voxelize(cell_nm, [o[0], o[1], o[2] - lower], d);
+            if !w.any() {
+                return None;
+            }
+            let mut one = Vec::new();
+            let dd = [w.dims[0], w.dims[1], w.dims[2] - lower as usize];
+            let mut skin = Bits3::new(dd);
+            let mut any = false;
+            for z in 0..dd[2] {
+                for y in 0..dd[1] {
+                    let a = w.row(y, z + lower as usize);
+                    let s = skin.row(y, z);
+                    for i in 0..w.wpr {
+                        let below = if z + lower as usize == 0 { 0 } else { w.d[w.row(y, z + lower as usize - 1) + i] };
+                        let v = w.d[a + i] & !below;
+                        skin.d[s + i] = v;
+                        any |= v != 0;
+                    }
+                }
+            }
+            if any {
+                one.push(SkinTile { o, skin });
+            }
+            one.pop()
+        })
+        .collect();
+    out.extend(made.into_iter().flatten());
+    out
+}
+
+fn dilate_elem(b: &Bits3, elem: &CoarseElement) -> Bits3 {
+    match elem {
+        CoarseElement::CubeCross { cube, cross } => b.dilate_cube_cross(*cube as usize, *cross as usize),
+        CoarseElement::Offsets(list) => {
+            let mut out = Bits3::new(b.dims);
+            for o in list {
+                out.or_from(b, [o[0] as isize, o[1] as isize, o[2] as isize]);
+            }
+            out
+        }
+    }
+}
+
+pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, deadline_s: f64) -> (Vec<Placement>, RefineStats) {
+    let params = &prep.params;
+    let v = prep.grid.voxel_nm;
+    let margin = params.wall_margin_voxels as i64;
+    let rule = LinearDiagonalRule { gap_linear: params.gap_linear_voxels as i64, gap_diagonal: params.gap_diagonal_voxels as i64 };
+    let chain = level_chain(geo.k);
+    let mut stats = RefineStats { levels_planned: chain.clone(), ..Default::default() };
+    let mut its: Vec<It> = items
+        .iter()
+        .map(|r| {
+            let p = &r.placement;
+            let part = &prep.job.parts[p.part as usize];
+            let solid = prep.cache.solid(part, p.rotation);
+            let dims = solid.dims(v);
+            It { part: p.part, rot: p.rotation, esc: r.escape, t: [p.translation[0] as i64, p.translation[1] as i64, p.translation[2] as i64], dims, solid }
+        })
+        .collect();
+    let n = its.len();
+    let grid_hi = [prep.grid.dims[0] as i64, prep.grid.dims[1] as i64, prep.grid.dims[2] as i64];
+    let mut moved = vec![false; n];
+    let mut parent = geo.k;
+    let start = ctl.elapsed();
+    'levels: for (li, &m) in chain.iter().enumerate() {
+        let cell_nm = m * v;
+        let elem = rule.coarse_element(m);
+        let r = elem.reach();
+        // Slack left by the level above: its keep-out rounding plus two cells.
+        let parent_elem_reach = rule.coarse_element(parent).reach();
+        let jcap = (((parent_elem_reach + 3) * parent) / m + 2).min(96);
+        let reach_vox = (r + 1) * m;
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (its[i].t[2], i));
+        let mut bases: HashMap<(u32, u16), Option<(i64, Bits3)>> = HashMap::new();
+        for (oi, &ai) in order.iter().enumerate() {
+            if ctl.cancelled() || ctl.elapsed() > deadline_s {
+                stats.stopped_by_time = !ctl.cancelled();
+                break 'levels;
+            }
+            if its[ai].esc != 0 {
+                continue;
+            }
+            let mut tiles: Option<Vec<SkinTile>> = None;
+            // Repeat while the part falls freely through the whole range.
+            for _ in 0..64 {
+                let a = &its[ai];
+                let floor_j = (a.t[2] - margin) / m;
+                let jmax = jcap.min(floor_j);
+                if jmax <= 0 {
+                    break;
+                }
+                let (alo, ahi) = (a.t, [a.t[0] + a.dims[0], a.t[1] + a.dims[1], a.t[2] + a.dims[2]]);
+                let sweep_lo_z = alo[2] - jmax * m;
+                // Nothing may slide into the escape path of a part that
+                // leaves sideways and was placed later.
+                let mut barred = false;
+                for (bi, b) in its.iter().enumerate() {
+                    if bi <= ai || b.esc == 0 || b.esc == 5 {
+                        continue;
+                    }
+                    let (mut blo, mut bhi) = (b.t, [b.t[0] + b.dims[0], b.t[1] + b.dims[1], b.t[2] + b.dims[2]]);
+                    match b.esc {
+                        1 => bhi[0] = grid_hi[0],
+                        2 => blo[0] = 0,
+                        3 => bhi[1] = grid_hi[1],
+                        _ => blo[1] = 0,
+                    }
+                    if alo[0] < bhi[0] && blo[0] < ahi[0] && alo[1] < bhi[1] && blo[1] < ahi[1] && sweep_lo_z < bhi[2] && blo[2] < ahi[2] {
+                        barred = true;
+                        break;
+                    }
+                }
+                if barred {
+                    break;
+                }
+                let neigh: Vec<usize> = (0..n)
+                    .filter(|&bi| {
+                        if bi == ai {
+                            return false;
+                        }
+                        let b = &its[bi];
+                        let bhi = [b.t[0] + b.dims[0], b.t[1] + b.dims[1], b.t[2] + b.dims[2]];
+                        b.t[0] - reach_vox < ahi[0]
+                            && alo[0] - reach_vox < bhi[0]
+                            && b.t[1] - reach_vox < ahi[1]
+                            && alo[1] - reach_vox < bhi[1]
+                            && b.t[2] - reach_vox < ahi[2]
+                            && sweep_lo_z - reach_vox < bhi[2]
+                    })
+                    .collect();
+                let slide = if neigh.is_empty() {
+                    jmax
+                } else {
+                    if tiles.is_none() {
+                        let base = bases.entry((a.part, a.rot)).or_insert(None);
+                        tiles = Some(skin_tiles(a, cell_nm, base, m));
+                    }
+                    let bound = AtomicI64::new(jmax);
+                    let its_ref = &its;
+                    let elem_ref = &elem;
+                    tiles.as_ref().unwrap().par_iter().for_each(|tile| {
+                        let j_now = bound.load(Ordering::Relaxed);
+                        if j_now <= 0 {
+                            return;
+                        }
+                        let d = tile.skin.dims;
+                        let ro = [tile.o[0] - r, tile.o[1] - r, tile.o[2] - j_now - r];
+                        let rd = [d[0] + 2 * r as usize, d[1] + 2 * r as usize, d[2] + (j_now + 2 * r) as usize];
+                        // region in world voxels
+                        let wlo = [a.t[0] + ro[0] * m, a.t[1] + ro[1] * m, a.t[2] + ro[2] * m];
+                        let whi = [wlo[0] + rd[0] as i64 * m, wlo[1] + rd[1] as i64 * m, wlo[2] + rd[2] as i64 * m];
+                        let mut occ: Option<Bits3> = None;
+                        for &bi in &neigh {
+                            let b = &its_ref[bi];
+                            let bhi = [b.t[0] + b.dims[0], b.t[1] + b.dims[1], b.t[2] + b.dims[2]];
+                            if (0..3).any(|k| b.t[k] >= whi[k] || bhi[k] <= wlo[k]) {
+                                continue;
+                            }
+                            // the same cells in b's lattice
+                            let bo = [ro[0] + (a.t[0] - b.t[0]) / m, ro[1] + (a.t[1] - b.t[1]) / m, ro[2] + (a.t[2] - b.t[2]) / m];
+                            let w = b.solid.voxelize(cell_nm, bo, rd);
+                            if w.any() {
+                                match occ.as_mut() {
+                                    Some(o) => {
+                                        for (x, y) in o.d.iter_mut().zip(&w.d) {
+                                            *x |= *y;
+                                        }
+                                    }
+                                    None => occ = Some(w),
+                                }
+                            }
+                        }
+                        let Some(occ) = occ else { return };
+                        let keep = dilate_elem(&occ, elem_ref);
+                        let mut limit = j_now;
+                        for j in 1..=j_now {
+                            if tile.skin.and_any_offset(&keep, [r as isize, r as isize, (j_now + r - j) as isize]) {
+                                limit = j - 1;
+                                break;
+                            }
+                        }
+                        bound.fetch_min(limit, Ordering::Relaxed);
+                    });
+                    bound.load(Ordering::Relaxed)
+                };
+                if slide <= 0 {
+                    break;
+                }
+                its[ai].t[2] -= slide * m;
+                stats.total_drop_voxels += slide * m;
+                moved[ai] = true;
+                if slide < jmax {
+                    break;
+                }
+            }
+            if oi % 8 == 0 {
+                let frac = (li as f32 + oi as f32 / n.max(1) as f32) / chain.len().max(1) as f32;
+                let h = its.iter().map(|i| i.t[2] + i.dims[2]).max().unwrap_or(0);
+                ctl.report(Stage::Refine, 0.7 + 0.22 * frac, &format!("Tightening gaps ({} µm steps)", m * v / 1000), n, prep.grid.vox_to_mm(h), 0.0, 0);
+            }
+        }
+        stats.finest_level_voxels = m;
+        parent = m;
+    }
+    let _ = start;
+    stats.moved_parts = moved.iter().filter(|x| **x).count();
+    let placements = items
+        .iter()
+        .zip(&its)
+        .map(|(r, it)| Placement { translation: [it.t[0] as i32, it.t[1] as i32, it.t[2] as i32], ..r.placement })
+        .collect();
+    (placements, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn level_chains_divide() {
+        assert_eq!(level_chain(40), vec![20, 10, 5, 1]);
+        assert_eq!(level_chain(200), vec![100, 50, 25, 5, 1]);
+        assert_eq!(level_chain(7), vec![1]);
+        assert_eq!(level_chain(1), Vec::<i64>::new());
+        for k in 1..300 {
+            let mut prev = k;
+            for m in level_chain(k) {
+                assert_eq!(prev % m, 0);
+                prev = m;
+            }
+            assert!(k == 1 || prev == 1);
+        }
+    }
 }

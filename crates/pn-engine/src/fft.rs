@@ -1,11 +1,10 @@
 //! 3D real FFT and correlation on the packing grid.
 //!
 //! Real arrays are indexed `(z·ny + y)·nx + x`; spectra hold `nx/2 + 1`
-//! complex values per row. The transforms run on the current rayon pool.
+//! complex values per row. Each transform runs on the calling thread.
 //! Results are floating point and are only ever used to *propose*
 //! placements; every proposal is confirmed with exact integer arithmetic.
 
-use rayon::prelude::*;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
@@ -63,102 +62,98 @@ impl Fft3 {
         self.nxh * self.n[1] * self.n[2]
     }
 
-    fn pass_y(&self, spec: &mut [Complex32], plan: &Arc<dyn Fft<f32>>) {
+    fn pass_y(&self, spec: &mut [Complex32], plan: &Arc<dyn Fft<f32>>, buf: &mut Vec<Complex32>, scratch: &mut Vec<Complex32>) {
         let (nxh, ny) = (self.nxh, self.n[1]);
         if ny == 1 {
             return;
         }
-        spec.par_chunks_mut(nxh * ny).for_each_init(
-            || (vec![Complex32::default(); nxh * ny], vec![Complex32::default(); plan.get_inplace_scratch_len()]),
-            |(buf, scratch), plane| {
-                for y in 0..ny {
-                    for x in 0..nxh {
-                        buf[x * ny + y] = plane[y * nxh + x];
-                    }
+        buf.resize(nxh * ny, Complex32::default());
+        scratch.resize(plan.get_inplace_scratch_len(), Complex32::default());
+        for plane in spec.chunks_mut(nxh * ny) {
+            for y in 0..ny {
+                let row = &plane[y * nxh..(y + 1) * nxh];
+                for x in 0..nxh {
+                    buf[x * ny + y] = row[x];
                 }
-                plan.process_with_scratch(buf, scratch);
-                for y in 0..ny {
-                    for x in 0..nxh {
-                        plane[y * nxh + x] = buf[x * ny + y];
-                    }
+            }
+            plan.process_with_scratch(buf, scratch);
+            for y in 0..ny {
+                let row = &mut plane[y * nxh..(y + 1) * nxh];
+                for x in 0..nxh {
+                    row[x] = buf[x * ny + y];
                 }
-            },
-        );
+            }
+        }
     }
 
-    fn pass_z(&self, spec: &mut [Complex32], tmp: &mut Vec<Complex32>, plan: &Arc<dyn Fft<f32>>) {
+    fn pass_z(&self, spec: &mut [Complex32], plan: &Arc<dyn Fft<f32>>, buf: &mut Vec<Complex32>, scratch: &mut Vec<Complex32>) {
         let (nxh, ny, nz) = (self.nxh, self.n[1], self.n[2]);
         if nz == 1 {
             return;
         }
-        tmp.resize(spec.len(), Complex32::default());
-        {
-            let src: &[Complex32] = spec;
-            tmp.par_chunks_mut(nxh * nz).enumerate().for_each_init(
-                || vec![Complex32::default(); plan.get_inplace_scratch_len()],
-                |scratch, (y, chunk)| {
-                    for z in 0..nz {
-                        let row = &src[(z * ny + y) * nxh..(z * ny + y) * nxh + nxh];
-                        for x in 0..nxh {
-                            chunk[x * nz + z] = row[x];
-                        }
-                    }
-                    plan.process_with_scratch(chunk, scratch);
-                },
-            );
-        }
-        let src: &[Complex32] = tmp;
-        spec.par_chunks_mut(nxh * ny).enumerate().for_each(|(z, plane)| {
-            for y in 0..ny {
+        // One (x, z) slab at a time: it fits in cache, and rows are read and
+        // written contiguously.
+        buf.resize(nxh * nz, Complex32::default());
+        scratch.resize(plan.get_inplace_scratch_len(), Complex32::default());
+        for y in 0..ny {
+            for z in 0..nz {
+                let row = &spec[(z * ny + y) * nxh..(z * ny + y) * nxh + nxh];
                 for x in 0..nxh {
-                    plane[y * nxh + x] = src[(y * nxh + x) * nz + z];
+                    buf[x * nz + z] = row[x];
                 }
             }
-        });
+            plan.process_with_scratch(buf, scratch);
+            for z in 0..nz {
+                let row = &mut spec[(z * ny + y) * nxh..(z * ny + y) * nxh + nxh];
+                for x in 0..nxh {
+                    row[x] = buf[x * nz + z];
+                }
+            }
+        }
     }
 
-    /// Forward transform. `spec` must have `spec_len()` elements.
+    /// Forward transform. `spec` must have `spec_len()` elements. Runs on
+    /// the calling thread; callers parallelise across transforms.
     pub fn forward(&self, real: &[f32], spec: &mut [Complex32], tmp: &mut Vec<Complex32>) {
         let (nx, nxh) = (self.n[0], self.nxh);
         debug_assert_eq!(real.len(), self.real_len());
         debug_assert_eq!(spec.len(), self.spec_len());
-        let r2c = &self.r2c;
-        spec.par_chunks_mut(nxh).zip(real.par_chunks(nx)).for_each_init(
-            || (vec![0f32; nx], r2c.make_scratch_vec()),
-            |(inp, scratch), (out, row)| {
-                inp.copy_from_slice(row);
-                let _ = r2c.process_with_scratch(inp, out, scratch);
-            },
-        );
-        self.pass_y(spec, &self.fy);
-        self.pass_z(spec, tmp, &self.fz);
+        let mut inp = vec![0f32; nx];
+        let mut scratch = self.r2c.make_scratch_vec();
+        for (out, row) in spec.chunks_mut(nxh).zip(real.chunks(nx)) {
+            inp.copy_from_slice(row);
+            let _ = self.r2c.process_with_scratch(&mut inp, out, &mut scratch);
+        }
+        let mut sc = Vec::new();
+        self.pass_y(spec, &self.fy, tmp, &mut sc);
+        self.pass_z(spec, &self.fz, tmp, &mut sc);
     }
 
     /// Inverse transform, normalised. `spec` is destroyed.
     pub fn inverse(&self, spec: &mut [Complex32], real: &mut [f32], tmp: &mut Vec<Complex32>) {
         let (nx, nxh) = (self.n[0], self.nxh);
-        self.pass_z(spec, tmp, &self.iz);
-        self.pass_y(spec, &self.iy);
-        let c2r = &self.c2r;
+        let mut sc = Vec::new();
+        self.pass_z(spec, &self.iz, tmp, &mut sc);
+        self.pass_y(spec, &self.iy, tmp, &mut sc);
         let scale = 1.0 / self.real_len() as f32;
-        real.par_chunks_mut(nx).zip(spec.par_chunks_mut(nxh)).for_each_init(
-            || c2r.make_scratch_vec(),
-            |scratch, (out, row)| {
-                // An "input values" error only says the imaginary parts that
-                // should be zero were not exactly zero; the result is valid.
-                let _ = c2r.process_with_scratch(row, out, scratch);
-                for v in out.iter_mut() {
-                    *v *= scale;
-                }
-            },
-        );
+        let mut scratch = self.c2r.make_scratch_vec();
+        for (out, row) in real.chunks_mut(nx).zip(spec.chunks_mut(nxh)) {
+            // An "input values" error only says the imaginary parts that
+            // should be zero were not exactly zero; the result is valid.
+            let _ = self.c2r.process_with_scratch(row, out, &mut scratch);
+            for v in out.iter_mut() {
+                *v *= scale;
+            }
+        }
     }
 
     /// `out(q) = Σ_c m(c) · k(q + c)` (cyclic), given the spectra of `m` and
     /// `k`. `work` and `tmp` are scratch buffers.
     pub fn correlate(&self, fm: &[Complex32], fk: &[Complex32], work: &mut Vec<Complex32>, tmp: &mut Vec<Complex32>, out: &mut [f32]) {
         work.resize(self.spec_len(), Complex32::default());
-        work.par_iter_mut().zip(fm.par_iter().zip(fk.par_iter())).for_each(|(w, (a, b))| *w = a.conj() * *b);
+        for (w, (a, b)) in work.iter_mut().zip(fm.iter().zip(fk.iter())) {
+            *w = a.conj() * *b;
+        }
         self.inverse(work, out, tmp);
     }
 }

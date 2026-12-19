@@ -154,3 +154,93 @@ impl Bits3 {
         }
     }
 }
+
+impl Bits3 {
+    /// Is there a cell `p` with `self[p]` and `other[p + off]` both set?
+    pub fn and_any_offset(&self, other: &Bits3, off: [isize; 3]) -> bool {
+        let onx = other.dims[0] as isize;
+        for z in 0..self.dims[2] {
+            let oz = z as isize + off[2];
+            if oz < 0 || oz >= other.dims[2] as isize {
+                continue;
+            }
+            for y in 0..self.dims[1] {
+                let oy = y as isize + off[1];
+                if oy < 0 || oy >= other.dims[1] as isize {
+                    continue;
+                }
+                let sr = self.row(y, z);
+                let or = other.row(oy as usize, oz as usize);
+                for i in 0..self.wpr {
+                    let w = self.d[sr + i];
+                    if w == 0 {
+                        continue;
+                    }
+                    // bits of `other` at x = i*64 + off[0] .. +64
+                    let base = i as isize * 64 + off[0];
+                    if base >= onx || base <= -64 {
+                        continue;
+                    }
+                    let fetch = |wi: isize| -> u64 {
+                        if wi < 0 || wi as usize >= other.wpr {
+                            0
+                        } else {
+                            other.d[or + wi as usize]
+                        }
+                    };
+                    let wi = base.div_euclid(64);
+                    let sh = base.rem_euclid(64) as u32;
+                    let mut o = fetch(wi) >> sh;
+                    if sh != 0 {
+                        o |= fetch(wi + 1) << (64 - sh);
+                    }
+                    if w & o != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// OR of this grid moved by `0..=k` cells along `axis` in direction
+    /// `sign` (cells moved outside are dropped).
+    fn sweep(&self, axis: usize, k: usize, sign: isize) -> Bits3 {
+        let mut acc = self.clone();
+        let mut have = 0usize;
+        while have < k {
+            let step = (have + 1).min(k - have);
+            let tmp = acc.clone();
+            let mut off = [0isize; 3];
+            off[axis] = sign * step as isize;
+            acc.or_from(&tmp, off);
+            have += step;
+        }
+        acc
+    }
+
+    /// Dilate in place by a cube of radius `cube` joined with an axis cross
+    /// of radius `cross` (no padding is added: cells pushed outside are lost).
+    pub fn dilate_cube_cross(&self, cube: usize, cross: usize) -> Bits3 {
+        let mut out = self.clone();
+        for axis in 0..3 {
+            let mut d = out.sweep(axis, cube, 1);
+            let b = out.sweep(axis, cube, -1);
+            for (x, y) in d.d.iter_mut().zip(&b.d) {
+                *x |= *y;
+            }
+            out = d;
+        }
+        if cross > cube {
+            for axis in 0..3 {
+                for sign in [1isize, -1] {
+                    let s = self.sweep(axis, cross, sign);
+                    for (x, y) in out.d.iter_mut().zip(&s.d) {
+                        *x |= *y;
+                    }
+                }
+            }
+        }
+        out
+    }
+}

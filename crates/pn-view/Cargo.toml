@@ -1,0 +1,13 @@
+[package]
+name = "pn-view"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "PowderNest interactive 3D preview: an egui widget that renders placed part meshes in a build volume with wgpu"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts"] }
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+png = "0.18"

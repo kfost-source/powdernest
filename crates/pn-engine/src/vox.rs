@@ -12,6 +12,16 @@
 use crate::bits::Bits3;
 use pn_model::Mesh;
 
+/// Which triangle-touched cells `voxelize_ex` should also report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    None,
+    /// Cells touched by any triangle.
+    All,
+    /// Cells touched by a triangle whose normal points downward (n.z < 0).
+    Down,
+}
+
 pub struct Solid {
     pub v: Vec<[i64; 3]>,
     pub t: Vec<[u32; 3]>,
@@ -88,9 +98,19 @@ impl Solid {
     /// Occupancy of the cell box `origin .. origin + dims` at cell size
     /// `cell` (nm), in the solid's own frame.
     pub fn voxelize(&self, cell: i64, origin: [i64; 3], dims: [usize; 3]) -> Bits3 {
+        self.voxelize_ex(cell, origin, dims, Surface::None).0
+    }
+
+    /// As `voxelize`, and optionally also the cells that triangles pass
+    /// through (all triangles, or only those facing downward).
+    pub fn voxelize_ex(&self, cell: i64, origin: [i64; 3], dims: [usize; 3], surface: Surface) -> (Bits3, Option<Bits3>) {
         let mut out = Bits3::new(dims);
+        let mut surf = match surface {
+            Surface::None => None,
+            _ => Some(Bits3::new(dims)),
+        };
         if dims.iter().any(|d| *d == 0) {
-            return out;
+            return (out, surf);
         }
         let c = cell as i128;
         let (ox, oy, oz) = (origin[0] as i128, origin[1] as i128, origin[2] as i128);
@@ -219,6 +239,11 @@ impl Solid {
                         }
                         if a <= b {
                             out.set_range((j - oy) as usize, (k - oz) as usize, (a - ox) as usize, (b - ox + 1) as usize);
+                            if let Some(sf) = surf.as_mut() {
+                                if surface == Surface::All || n[2] < 0 {
+                                    sf.set_range((j - oy) as usize, (k - oz) as usize, (a - ox) as usize, (b - ox + 1) as usize);
+                                }
+                            }
                         }
                     }
                 }
@@ -296,7 +321,7 @@ impl Solid {
             }
             s = e;
         }
-        out
+        (out, surf)
     }
 
     /// The whole solid at cell size `cell`.

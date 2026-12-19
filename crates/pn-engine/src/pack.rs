@@ -160,6 +160,8 @@ struct Placed {
     inst: u32,
     cp: Arc<CPart>,
     q: [u16; 3],
+    /// Escape direction found when the part was placed.
+    esc: u8,
 }
 
 #[derive(Clone)]
@@ -227,7 +229,7 @@ impl State {
         });
     }
 
-    fn place(&mut self, inst: u32, cp: &Arc<CPart>, q: [u16; 3]) {
+    fn place(&mut self, inst: u32, cp: &Arc<CPart>, q: [u16; 3], esc: u8) {
         self.keep_update(cp, q, true);
         let g = self.g;
         let occ = &mut self.occ;
@@ -246,7 +248,7 @@ impl State {
                 self.lmin[axis][li] = self.lmin[axis][li].min((q[axis] + l[2]) as i16);
             }
         }
-        self.placed.push(Placed { inst, cp: cp.clone(), q });
+        self.placed.push(Placed { inst, cp: cp.clone(), q, esc });
     }
 
     /// Remove the placed part at position `pi` in the placement list.
@@ -483,7 +485,7 @@ fn distance_field(st: &State, zs: usize, dmax: u8) -> Vec<u8> {
 }
 
 enum Found {
-    At(usize, [u16; 3]),
+    At(usize, [u16; 3], u8),
     NoSpace,
     NotRemovable,
 }
@@ -524,13 +526,13 @@ fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
     drop(phi);
 
     let keep_n = ctx.keep_per_orientation;
-    let per: Vec<Vec<(f32, usize, u32)>> = fitting
+    let per: Vec<(Vec<(f32, usize, u32, u8)>, bool)> = fitting
         .par_iter()
         .map(|&ci| {
             let cp = &cands[ci];
             let p = cp.dims;
             if p[2] > zs {
-                return Vec::new();
+                return (Vec::new(), false);
             }
             let mut bufs = ctx.take_bufs();
             let fm = ctx.mask_spec(cp, &fft, &mut bufs);
@@ -551,7 +553,8 @@ fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
                     }
                 }
             }
-            let mut best: Vec<(f32, usize, u32)> = Vec::new();
+            let mut best: Vec<(f32, usize, u32, u8)> = Vec::new();
+            let mut trapped = false;
             if any {
                 fft.correlate(&fm, &fd, work, tmp, b);
                 let inv_cells = 1.0 / cp.ncells.max(1) as f32;
@@ -572,7 +575,13 @@ fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
                                 s += amp * hash01(seed ^ ((ci as u64) << 40) ^ gi as u64);
                             }
                             if best.len() < keep_n || s < worst {
-                                best.push((s, ci, gi));
+                                // Only positions the part can later be
+                                // removed from are candidates.
+                                let Some(esc) = st.escape(cp, [x as u16, y as u16, z as u16]) else {
+                                    trapped = true;
+                                    continue;
+                                };
+                                best.push((s, ci, gi, esc));
                                 if best.len() >= 2 * keep_n {
                                     best.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.2.cmp(&r.2)));
                                     best.truncate(keep_n);
@@ -586,26 +595,22 @@ fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
                 best.truncate(keep_n);
             }
             ctx.give_bufs(bufs);
-            best
+            (best, trapped)
         })
         .collect();
 
-    let mut all: Vec<(f32, usize, u32)> = per.into_iter().flatten().collect();
+    let saw_trapped = per.iter().any(|p| p.1);
+    let mut all: Vec<(f32, usize, u32, u8)> = per.into_iter().flat_map(|p| p.0).collect();
     all.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.1.cmp(&r.1)).then(l.2.cmp(&r.2)));
-    let mut saw_free = false;
-    for (_, ci, gi) in all {
+    for (_, ci, gi, esc) in all {
         let gi = gi as usize;
         let q = [(gi % g[0]) as u16, ((gi / g[0]) % g[1]) as u16, (gi / (g[0] * g[1])) as u16];
         let cp = &cands[ci];
-        if !st.free_exact(cp, q) {
-            continue;
-        }
-        saw_free = true;
-        if st.escape(cp, q).is_some() {
-            return Found::At(ci, q);
+        if st.free_exact(cp, q) {
+            return Found::At(ci, q, esc);
         }
     }
-    if saw_free {
+    if saw_trapped {
         Found::NotRemovable
     } else {
         Found::NoSpace
@@ -736,7 +741,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
         }
         let part = prep.instances[inst as usize].0 as usize;
         match find_place(&st, &cands[part], &ctx, None) {
-            Found::At(ci, q) => st.place(inst, &cands[part][ci], q),
+            Found::At(ci, q, esc) => st.place(inst, &cands[part][ci], q, esc),
             Found::NoSpace => {
                 reasons.insert(inst, UnplacedReason::NoSpace);
             }
@@ -815,7 +820,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
                 }
                 let part = prep.instances[inst as usize].0 as usize;
                 match find_place(&st, &cands[part], &ctx, noise) {
-                    Found::At(ci, q) => st.place(inst, &cands[part][ci], q),
+                    Found::At(ci, q, esc) => st.place(inst, &cands[part][ci], q, esc),
                     Found::NoSpace => {
                         reasons.insert(inst, UnplacedReason::NoSpace);
                     }
@@ -847,24 +852,31 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
 
     // ---- refinement and conversion to print voxels -----------------------------
     let t_refine = Instant::now();
-    let placements: Vec<Placement> = st
+    let items: Vec<crate::refine::RItem> = st
         .placed
         .iter()
         .map(|p| {
             let (part, copy) = prep.instances[p.inst as usize];
-            Placement {
-                part,
-                copy,
-                rotation: p.cp.rot,
-                translation: [
-                    (geo.origin + p.q[0] as i64 * geo.k) as i32,
-                    (geo.origin + p.q[1] as i64 * geo.k) as i32,
-                    (geo.origin + p.q[2] as i64 * geo.k) as i32,
-                ],
+            crate::refine::RItem {
+                placement: Placement {
+                    part,
+                    copy,
+                    rotation: p.cp.rot,
+                    translation: [
+                        (geo.origin + p.q[0] as i64 * geo.k) as i32,
+                        (geo.origin + p.q[1] as i64 * geo.k) as i32,
+                        (geo.origin + p.q[2] as i64 * geo.k) as i32,
+                    ],
+                },
+                escape: p.esc,
             }
         })
         .collect();
-    let placements = if params.tuning.refine && !ctl.cancelled() { crate::refine::run(prep, &ctx.geo, placements, ctl) } else { placements };
+    let placements: Vec<Placement> = if params.tuning.refine && !ctl.cancelled() {
+        crate::refine::run(prep, &ctx.geo, items, ctl, params.time_budget_s * 0.8).0
+    } else {
+        items.into_iter().map(|i| i.placement).collect()
+    };
     let refine_seconds = t_refine.elapsed().as_secs_f64();
 
     let mut layout = Layout { placements, unplaced: Vec::new() };
