@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 pub struct ShapeCache {
     solids: Mutex<HashMap<(String, u16), Arc<Solid>>>,
     solid_bytes: AtomicU64,
-    grids: Mutex<HashMap<(String, u16, i64), Arc<Bits3>>>,
+    grids: Mutex<HashMap<(String, u16, i64, bool), Arc<Bits3>>>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
 }
@@ -54,7 +54,13 @@ impl ShapeCache {
 
     /// The whole part voxelized at cell size `cell_nm`.
     pub fn grid(&self, part: &PartEntry, rotation: u16, cell_nm: i64) -> Arc<Bits3> {
-        let key = (part.mesh_hash.clone(), rotation, cell_nm);
+        self.grid_as(part, rotation, cell_nm, false)
+    }
+
+    /// As `grid`; with `hull` the part's 26-sided hull instead of its true
+    /// shape (for jobs that may not nest parts in each other's concavities).
+    pub fn grid_as(&self, part: &PartEntry, rotation: u16, cell_nm: i64, hull: bool) -> Arc<Bits3> {
+        let key = (part.mesh_hash.clone(), rotation, cell_nm, hull);
         if let Some(g) = self.grids.lock().unwrap().get(&key) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return g.clone();
@@ -63,9 +69,13 @@ impl ShapeCache {
         // Build a temporary solid unless one is already cached: keeping one
         // per rotation for every part would cost more than it saves.
         let cached = self.solids.lock().unwrap().get(&(part.mesh_hash.clone(), rotation)).cloned();
+        let all = |s: &Solid| {
+            let d = s.dims(cell_nm);
+            s.voxelize_as(hull, cell_nm, [0, 0, 0], [d[0] as usize, d[1] as usize, d[2] as usize])
+        };
         let g = Arc::new(match cached {
-            Some(s) => s.voxelize_all(cell_nm),
-            None => Solid::new(&part.mesh, rotation).voxelize_all(cell_nm),
+            Some(s) => all(&s),
+            None => all(&Solid::new(&part.mesh, rotation)),
         });
         self.grids.lock().unwrap().insert(key, g.clone());
         g

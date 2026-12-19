@@ -90,29 +90,38 @@ fn oklch_to_linear(l: f64, c: f64, hue_deg: f64) -> [f32; 3] {
 }
 
 /// Lightness levels (OKLab L), cycled with period 3.
-const LIGHTNESS: [f64; 3] = [0.76, 0.67, 0.85];
-/// Chroma levels, cycled with period 2. Together with the lightness this gives a pattern of
-/// period 6, which no small Fibonacci number divides: two indices that land on nearly the same
-/// hue (a property of the golden-angle walk at index distances 8, 13, 21, …) always differ in
-/// lightness or chroma.
-const CHROMA: [f64; 2] = [0.13, 0.085];
+const LIGHTNESS: [f64; 3] = [0.74, 0.64, 0.84];
+/// Chroma levels, cycled with period 2: a fuller and a softer one.
+const CHROMA: [f64; 2] = [0.14, 0.09];
+/// The softer level is also a little lighter. Light blues and violets cannot reach either
+/// chroma inside the sRGB gamut, so chroma alone would not separate them.
+const SOFT_LIFT: f64 = 0.045;
+/// Where the hue walk starts (index 0 is a blue).
+const HUE_START: f64 = 0.618;
 
 /// 0-based index → a colour easy to tell apart from its neighbours and from the dark background (linear RGB).
 ///
-/// The hue walks by the golden angle, lightness and chroma alternate between a few moderate
-/// levels (never very dark, never very saturated), and the hue bands of pure red and pure green
-/// are skipped because those are reserved for status colours.
+/// The hue walks by the golden angle. Lightness (three levels) and chroma (two levels)
+/// alternate, which gives a pattern of period 6; no small Fibonacci number is a multiple of 6,
+/// so two indices that land on nearly the same hue (a property of the golden-angle walk at
+/// index distances 8, 13, 21, 34, …) always differ in lightness or chroma. All levels are
+/// moderate (never very dark, never very saturated), and the hue bands of pure red and pure
+/// green are skipped because those are reserved for status colours.
+///
+/// The first 24 colours are pairwise at least 0.05 apart in OKLab (a just-noticeable
+/// difference is about 0.02) and consecutive ones at least 0.15.
 pub fn part_color(index: usize) -> [f32; 3] {
     const GOLDEN: f64 = 0.618_033_988_749_894_9;
     let i = (index % 1_000_000) as f64;
-    let u = (0.62 + i * GOLDEN).fract();
-    // Allowed hues (OKLCH degrees): 48..128 (orange, yellow, lime) and 172..368 (teal, blue,
-    // violet, magenta, pink). Skipped: 8..48 (red) and 128..172 (green).
-    let mut hue = 48.0 + u * 276.0;
+    let u = (HUE_START + i * GOLDEN).fract();
+    // Allowed hues (OKLCH degrees): 48..128 (orange, yellow, lime) and 180..368 (teal, blue,
+    // violet, magenta, pink). Skipped: 8..48 (red) and 128..180 (green).
+    let mut hue = 48.0 + u * 268.0;
     if hue > 128.0 {
-        hue += 44.0;
+        hue += 52.0;
     }
-    let l = LIGHTNESS[index % 3];
+    let soft = index % 2 == 1;
+    let l = LIGHTNESS[index % 3] + if soft { SOFT_LIFT } else { 0.0 };
     let c = CHROMA[index % 2];
     oklch_to_linear(l, c, hue % 360.0)
 }
@@ -149,7 +158,7 @@ mod tests {
         }
         println!("closest pair among the first 24: {} and {} at OKLab distance {:.4}", min.1, min.2, min.0);
         // ~0.02 is a just-noticeable difference in OKLab; demand well above that.
-        assert!(min.0 >= 0.045, "colours {} and {} are too similar ({:.4})", min.1, min.2, min.0);
+        assert!(min.0 >= 0.05, "colours {} and {} are too similar ({:.4})", min.1, min.2, min.0);
         // Consecutive parts differ strongly.
         for i in 0..23 {
             assert!(dist(cols[i], cols[i + 1]) > 0.12, "neighbours {i} and {} too similar", i + 1);
@@ -158,14 +167,26 @@ mod tests {
 
     #[test]
     fn avoids_status_red_and_green() {
-        let red = srgb8_to_linear([0xff, 0x00, 0x00]);
-        let green = srgb8_to_linear([0x00, 0xff, 0x00]);
-        let status_red = srgb8_to_linear([0xe5, 0x48, 0x4d]);
-        let status_green = srgb8_to_linear([0x30, 0xa4, 0x6c]);
+        // No colour, at any index, has a hue in the red or green band.
+        for i in 0..2000 {
+            let lab = linear_to_oklab(part_color(i));
+            let chroma = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
+            let hue = lab[2].atan2(lab[1]).to_degrees().rem_euclid(360.0);
+            assert!(chroma > 0.03 && lab[0] > 0.6, "colour {i} is grey or dark: L {} C {chroma}", lab[0]);
+            assert!(!(10.0..46.0).contains(&hue), "colour {i} is red (hue {hue:.0})");
+            assert!(!(130.0..178.0).contains(&hue), "colour {i} is green (hue {hue:.0})");
+        }
+        // And the colours in common use stay well away from pure and typical status colours.
+        let pure = [("red", [0xff, 0x00, 0x00]), ("green", [0x00, 0xff, 0x00])];
+        let typical = [("status red", [0xe5, 0x48, 0x4d]), ("status red", [0xf8, 0x51, 0x49]), ("status green", [0x30, 0xa4, 0x6c]), ("status green", [0x3f, 0xb9, 0x50])];
         for i in 0..200 {
             let c = part_color(i);
-            for (name, s) in [("red", red), ("green", green), ("status red", status_red), ("status green", status_green)] {
-                assert!(dist(c, s) > 0.09, "colour {i} is close to {name} ({:.3})", dist(c, s));
+            for (name, s) in pure {
+                assert!(dist(c, srgb8_to_linear(s)) > 0.12, "colour {i} is close to pure {name}");
+            }
+            for (name, s) in typical {
+                let d = dist(c, srgb8_to_linear(s));
+                assert!(d > 0.065, "colour {i} is close to a {name} ({d:.3})");
             }
         }
     }

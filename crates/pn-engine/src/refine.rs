@@ -82,7 +82,7 @@ struct SkinTile {
 
 /// Downward-exposed cells (occupied, with an empty cell directly below) of a
 /// part at cell size `m` voxels, split into tiles.
-fn skin_tiles(it: &It, cell_nm: i64, base: &mut Option<(i64, Bits3)>, m: i64) -> Vec<SkinTile> {
+fn skin_tiles(it: &It, hull: bool, cell_nm: i64, base: &mut Option<(i64, Bits3)>, m: i64) -> Vec<SkinTile> {
     let dm = it.solid.dims(cell_nm);
     let mut out = Vec::new();
     let mut push_from = |w: &Bits3, o: [i64; 3], lower: i64| {
@@ -107,7 +107,7 @@ fn skin_tiles(it: &It, cell_nm: i64, base: &mut Option<(i64, Bits3)>, m: i64) ->
         }
     };
     if dm[0] * dm[1] * dm[2] <= WHOLE_LIMIT {
-        let whole = it.solid.voxelize_all(cell_nm);
+        let whole = it.solid.voxelize_as(hull, cell_nm, [0, 0, 0], [dm[0] as usize, dm[1] as usize, dm[2] as usize]);
         let mut tz = 0;
         while tz < dm[2] {
             let mut ty = 0;
@@ -127,6 +127,11 @@ fn skin_tiles(it: &It, cell_nm: i64, base: &mut Option<(i64, Bits3)>, m: i64) ->
             }
             tz += TILE;
         }
+        return out;
+    }
+    if hull {
+        // Hull grids this large are not refined further (the option is
+        // rare and the hull has no surface triangles to guide the search).
         return out;
     }
     // Large grid: only tiles that can hold downward-facing surface, found
@@ -214,6 +219,7 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
     let v = prep.grid.voxel_nm;
     let margin = params.wall_margin_voxels as i64;
     let rule = LinearDiagonalRule { gap_linear: params.gap_linear_voxels as i64, gap_diagonal: params.gap_diagonal_voxels as i64 };
+    let hull = !params.nest_in_concavities;
     let chain = level_chain(geo.k);
     let mut stats = RefineStats { levels_planned: chain.clone(), ..Default::default() };
     let mut its: Vec<It> = items
@@ -303,7 +309,7 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
                 } else {
                     if tiles.is_none() {
                         let base = bases.entry((a.part, a.rot)).or_insert(None);
-                        tiles = Some(skin_tiles(a, cell_nm, base, m));
+                        tiles = Some(skin_tiles(a, hull, cell_nm, base, m));
                     }
                     let bound = AtomicI64::new(jmax);
                     let its_ref = &its;
@@ -328,7 +334,7 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
                             }
                             // the same cells in b's lattice
                             let bo = [ro[0] + (a.t[0] - b.t[0]) / m, ro[1] + (a.t[1] - b.t[1]) / m, ro[2] + (a.t[2] - b.t[2]) / m];
-                            let w = b.solid.voxelize(cell_nm, bo, rd);
+                            let w = b.solid.voxelize_as(hull, cell_nm, bo, rd);
                             if w.any() {
                                 match occ.as_mut() {
                                     Some(o) => {

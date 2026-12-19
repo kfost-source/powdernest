@@ -167,3 +167,35 @@ fn priority_decides_which_parts_are_left_out() {
     assert!(!out.layout.unplaced.is_empty(), "the test volume should be too small for all parts");
     assert_eq!(out.layout.placements.iter().filter(|pl| pl.part == 1).count(), 2, "both high-priority parts must be placed");
 }
+
+#[test]
+fn concavity_nesting_can_be_switched_off() {
+    // A deep-pocket block and small cubes in a volume where the cubes fit
+    // inside the pocket. With nesting on, at least one cube goes inside the
+    // block's bounding box; with nesting off, none may.
+    let build = [30.0, 30.0, 30.0];
+    let opts = pn_io::ImportOptions::default();
+    let (block, rb) = pn_io::import_raw(&pn_gen::make_shape(pn_gen::ShapeKind::DeepPocket, 24.0, 11), 1.0, &opts).unwrap();
+    let (cube, rc) = pn_io::import_raw(&pn_gen::make_shape(pn_gen::ShapeKind::Box, 3.0, 2), 1.0, &opts).unwrap();
+    let mut cubes = pn_model::PartEntry::new("cube", cube, rc);
+    cubes.quantity = 40;
+    let job = Job { parts: vec![pn_model::PartEntry::new("block", block, rb), cubes] };
+    let inside = |out: &pn_engine::NestOutcome| -> usize {
+        let grid = out.grid;
+        let bb = |pl: &pn_model::Placement| {
+            let e = pn_engine::shapes::voxel_dims(pn_engine::shapes::rotated_extent(&job.parts[pl.part as usize].mesh, pl.rotation), grid.voxel_nm);
+            (pl.translation, [pl.translation[0] + e[0], pl.translation[1] + e[1], pl.translation[2] + e[2]])
+        };
+        let Some(block) = out.layout.placements.iter().find(|p| p.part == 0) else { return 0 };
+        let (blo, bhi) = bb(block);
+        out.layout.placements.iter().filter(|p| p.part == 1).filter(|p| { let (lo, hi) = bb(p); (0..3).all(|a| lo[a] >= blo[a] && hi[a] <= bhi[a]) }).count()
+    };
+    let mut p = params(100, build, 3, 3, 0);
+    p.tuning.packing_cells_target = 600_000;
+    let on = run(&job, &p, PackerKind::TrueShape);
+    p.nest_in_concavities = false;
+    let off = run(&job, &p, PackerKind::TrueShape);
+    eprintln!("cubes inside the block's bounding box: {} with nesting on, {} with nesting off", inside(&on), inside(&off));
+    assert!(inside(&on) > 0, "with nesting on, cubes should use the pocket");
+    assert_eq!(inside(&off), 0, "with nesting off, no cube may sit inside the block");
+}

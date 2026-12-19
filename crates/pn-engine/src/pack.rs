@@ -680,7 +680,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
         .map(|(pi, part)| {
             let mut out: Vec<Arc<CPart>> = Vec::new();
             for &(rot, _) in &prep.fits[pi] {
-                let mask = prep.cache.grid(part, rot, geo.cell_nm);
+                let mask = prep.cache.grid_as(part, rot, geo.cell_nm, !params.nest_in_concavities);
                 if (0..3).any(|a| mask.dims[a] > geo.g[a]) {
                     continue;
                 }

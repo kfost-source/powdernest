@@ -330,3 +330,66 @@ impl Solid {
         self.voxelize(cell, [0, 0, 0], [d[0] as usize, d[1] as usize, d[2] as usize])
     }
 }
+
+/// The 13 directions of a 26-sided discrete hull: axes, face diagonals and
+/// body diagonals.
+const DOP_DIRS: [[i64; 3]; 13] = [
+    [1, 0, 0], [0, 1, 0], [0, 0, 1],
+    [1, 1, 0], [1, -1, 0], [1, 0, 1], [1, 0, -1], [0, 1, 1], [0, 1, -1],
+    [1, 1, 1], [1, 1, -1], [1, -1, 1], [1, -1, -1],
+];
+
+impl Solid {
+    /// Support values of the solid along the 13 hull directions: (min, max)
+    /// of `d · v` over the vertices.
+    fn dop(&self) -> [(i64, i64); 13] {
+        let mut s = [(i64::MAX, i64::MIN); 13];
+        for v in &self.v {
+            for (k, d) in DOP_DIRS.iter().enumerate() {
+                let p = d[0] * v[0] + d[1] * v[1] + d[2] * v[2];
+                s[k].0 = s[k].0.min(p);
+                s[k].1 = s[k].1.max(p);
+            }
+        }
+        s
+    }
+
+    /// Cells that meet the solid's 26-sided hull (a superset of its convex
+    /// hull, which in turn contains the solid). Used when parts may not be
+    /// nested inside each other's concavities. A cell passes when its open
+    /// box meets every one of the 13 slabs, so the result is nested across
+    /// cell sizes in the same way as the true voxelization.
+    pub fn voxelize_hull(&self, cell: i64, origin: [i64; 3], dims: [usize; 3]) -> Bits3 {
+        let mut out = Bits3::new(dims);
+        let dop = self.dop();
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                'cells: for x in 0..dims[0] {
+                    let lo = [(origin[0] + x as i64) * cell, (origin[1] + y as i64) * cell, (origin[2] + z as i64) * cell];
+                    for (k, d) in DOP_DIRS.iter().enumerate() {
+                        let (mut mn, mut mx) = (0i64, 0i64);
+                        for a in 0..3 {
+                            let (p, q) = (d[a] * lo[a], d[a] * (lo[a] + cell));
+                            mn += p.min(q);
+                            mx += p.max(q);
+                        }
+                        if !(mx > dop[k].0 && mn < dop[k].1) {
+                            continue 'cells;
+                        }
+                    }
+                    out.set(x, y, z);
+                }
+            }
+        }
+        out
+    }
+
+    /// True shape or hull, by flag.
+    pub fn voxelize_as(&self, hull: bool, cell: i64, origin: [i64; 3], dims: [usize; 3]) -> Bits3 {
+        if hull {
+            self.voxelize_hull(cell, origin, dims)
+        } else {
+            self.voxelize(cell, origin, dims)
+        }
+    }
+}
