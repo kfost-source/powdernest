@@ -43,6 +43,7 @@ NEST OPTIONS
   --cells N           packing grid target cell count
   --max-rounds N      cap on search rounds
   --no-search, --no-refine
+  --tune NAME=VALUE   set a search tuning value (repeatable; see SearchTuning in pn-model)
   --profile FILE      printer profile JSON
   --out DIR           export the verified job (manifest + 3MF) to DIR
   --name NAME         base name of the exported files (default 'job')
@@ -169,6 +170,10 @@ pub fn params_from_args(args: &mut Args, profile: &PrinterProfile) -> Result<Par
     }
     if args.flag("--no-refine") {
         p.tuning.refine = false;
+    }
+    while let Some(kv) = args.value("--tune")? {
+        let (name, value) = kv.split_once('=').ok_or_else(|| format!("--tune expects name=value, got '{kv}'"))?;
+        p.tuning.set(name, value)?;
     }
     Ok(p)
 }

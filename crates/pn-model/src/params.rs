@@ -48,11 +48,80 @@ pub struct SearchTuning {
     pub refine: bool,
     /// Run the improvement search after the first construction pass.
     pub search: bool,
+    /// Weight of the cubic height term of the placement score, per cell of
+    /// grid height.
+    pub height_weight: f32,
+    /// Score penalty per cell by which a placement raises the build.
+    pub growth_weight: f32,
+    /// Cap of the distance field, in cells.
+    pub distance_cap: u8,
+    /// Candidate positions kept per orientation.
+    pub candidates: u32,
+    /// Orientations for which the proximity score is computed, chosen by the
+    /// lowest position each can reach (0 = all).
+    pub proximity_orientations: u32,
+    /// The search lifts parts whose top lies within this fraction of the
+    /// build height, drawn uniformly between the two values each round.
+    pub lift_band_min: f32,
+    pub lift_band_max: f32,
+    /// Largest share of the placed parts lifted in one round.
+    pub lift_limit: f32,
+    /// Amplitude of the score noise used to diversify search rounds.
+    pub noise: f32,
+    /// Share of the time budget the search may use before refinement.
+    pub search_time_share: f32,
+    /// Budget for cached part spectra, in MiB.
+    pub spectrum_cache_mb: u32,
 }
 
 impl Default for SearchTuning {
     fn default() -> Self {
-        SearchTuning { packing_cells_target: 4_000_000, stall_rounds: 6, max_rounds: None, refine: true, search: true }
+        SearchTuning {
+            packing_cells_target: 4_000_000,
+            stall_rounds: 6,
+            max_rounds: None,
+            refine: true,
+            search: true,
+            height_weight: 12.0,
+            growth_weight: 6.0,
+            distance_cap: 12,
+            candidates: 24,
+            proximity_orientations: 0,
+            lift_band_min: 0.08,
+            lift_band_max: 0.45,
+            lift_limit: 0.4,
+            noise: 0.35,
+            search_time_share: 0.5,
+            spectrum_cache_mb: 384,
+        }
+    }
+}
+
+impl SearchTuning {
+    /// Set a tuning value by name (`pnest --tune name=value`).
+    pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        fn p<T: std::str::FromStr>(name: &str, v: &str) -> Result<T, String> {
+            v.parse::<T>().map_err(|_| format!("--tune {name}: '{v}' is not a valid value"))
+        }
+        match name {
+            "packing_cells_target" => self.packing_cells_target = p(name, value)?,
+            "stall_rounds" => self.stall_rounds = p(name, value)?,
+            "refine" => self.refine = p(name, value)?,
+            "search" => self.search = p(name, value)?,
+            "height_weight" => self.height_weight = p(name, value)?,
+            "growth_weight" => self.growth_weight = p(name, value)?,
+            "distance_cap" => self.distance_cap = p(name, value)?,
+            "candidates" => self.candidates = p(name, value)?,
+            "proximity_orientations" => self.proximity_orientations = p(name, value)?,
+            "lift_band_min" => self.lift_band_min = p(name, value)?,
+            "lift_band_max" => self.lift_band_max = p(name, value)?,
+            "lift_limit" => self.lift_limit = p(name, value)?,
+            "noise" => self.noise = p(name, value)?,
+            "search_time_share" => self.search_time_share = p(name, value)?,
+            "spectrum_cache_mb" => self.spectrum_cache_mb = p(name, value)?,
+            _ => return Err(format!("--tune: unknown name '{name}'")),
+        }
+        Ok(())
     }
 }
 

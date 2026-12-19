@@ -19,6 +19,8 @@ pub struct Scenario {
     pub voxel_um: u32,
     pub preset: &'static str,
     pub count: usize,
+    /// Target fill fraction; replaces `count` when set.
+    pub fill: Option<f64>,
     pub seed: u64,
     pub time_s: f64,
     /// Targets from the brief (seconds, GB), where one exists.
@@ -29,22 +31,27 @@ pub struct Scenario {
 /// looks at; the held-out set uses different seeds and one preset
 /// (adversarial) that tuning never sees.
 pub fn scenarios() -> Vec<Scenario> {
-    let s = |name, sets, build_mm, voxel_um, preset, count, seed, time_s, target| Scenario { name, sets, build_mm, voxel_um, preset, count, seed, time_s, target };
+    let s = |name, sets, build_mm, voxel_um, preset, count, fill, seed, time_s, target| Scenario { name, sets, build_mm, voxel_um, preset, count, fill, seed, time_s, target };
+    let none: Option<f64> = None;
     vec![
-        s("small", &["scenarios", "small"], 100.0, 100, "mixed", 30, 1, 60.0, Some((60.0, 2.0))),
-        s("reference", &["scenarios", "reference"], 300.0, 50, "mixed", 200, 1, 600.0, Some((600.0, 6.0))),
-        s("stress", &["scenarios", "stress"], 300.0, 10, "mixed", 500, 1, 1800.0, Some((1800.0, 8.0))),
-        s("preset-many_small", &["presets"], 150.0, 100, "many_small", 200, 11, 180.0, None),
-        s("preset-mixed", &["presets"], 150.0, 100, "mixed", 100, 12, 180.0, None),
-        s("preset-large_with_filler", &["presets"], 150.0, 100, "large_with_filler", 60, 13, 180.0, None),
-        s("preset-adversarial", &["presets"], 150.0, 100, "adversarial", 60, 14, 180.0, None),
-        s("tune-mixed", &["tuning"], 100.0, 100, "mixed", 90, 21, 120.0, None),
-        s("tune-many_small", &["tuning"], 100.0, 100, "many_small", 260, 22, 120.0, None),
-        s("tune-large_with_filler", &["tuning"], 100.0, 100, "large_with_filler", 60, 23, 120.0, None),
-        s("held-mixed", &["heldout"], 100.0, 100, "mixed", 90, 121, 120.0, None),
-        s("held-large_with_filler", &["heldout"], 100.0, 100, "large_with_filler", 60, 122, 120.0, None),
-        s("held-adversarial", &["heldout"], 100.0, 100, "adversarial", 50, 123, 120.0, None),
-        s("held-many_small", &["heldout"], 100.0, 100, "many_small", 260, 124, 120.0, None),
+        // the three scenarios of the brief
+        s("small", &["scenarios", "small"], 100.0, 100, "mixed", 30, none, 1, 60.0, Some((60.0, 2.0))),
+        s("reference", &["scenarios", "reference"], 300.0, 50, "mixed", 200, none, 1, 600.0, Some((600.0, 6.0))),
+        s("stress", &["scenarios", "stress"], 300.0, 10, "mixed", 500, none, 1, 1800.0, Some((1800.0, 8.0))),
+        // every generator preset, dense enough to need several layers
+        s("preset-many_small", &["presets"], 60.0, 100, "many_small", 500, none, 11, 300.0, None),
+        s("preset-mixed", &["presets"], 150.0, 100, "mixed", 0, Some(0.10), 12, 300.0, None),
+        s("preset-large_with_filler", &["presets"], 150.0, 100, "large_with_filler", 250, none, 13, 300.0, None),
+        s("preset-adversarial", &["presets"], 150.0, 100, "adversarial", 0, Some(0.03), 14, 300.0, None),
+        // tuning set
+        s("tune-mixed", &["tuning"], 80.0, 100, "mixed", 0, Some(0.15), 21, 120.0, None),
+        s("tune-many_small", &["tuning"], 40.0, 100, "many_small", 300, none, 22, 120.0, None),
+        s("tune-large_with_filler", &["tuning"], 100.0, 100, "large_with_filler", 150, none, 23, 120.0, None),
+        // held-out set: other seeds, plus a preset tuning never sees
+        s("held-mixed", &["heldout"], 80.0, 100, "mixed", 0, Some(0.15), 121, 120.0, None),
+        s("held-many_small", &["heldout"], 40.0, 100, "many_small", 300, none, 124, 120.0, None),
+        s("held-large_with_filler", &["heldout"], 100.0, 100, "large_with_filler", 150, none, 122, 120.0, None),
+        s("held-adversarial", &["heldout"], 100.0, 100, "adversarial", 0, Some(0.04), 123, 120.0, None),
     ]
 }
 
@@ -114,6 +121,10 @@ pub fn cmd_bench(args: &mut Args) -> Result<i32, String> {
             extra.push(v);
         }
     }
+    while let Some(v) = args.value("--tune")? {
+        extra.push("--tune".to_string());
+        extra.push(v);
+    }
     for flag in ["--no-search", "--no-refine", "--no-concavities"] {
         if args.flag(flag) {
             extra.push(flag.to_string());
@@ -143,7 +154,10 @@ pub fn cmd_bench(args: &mut Args) -> Result<i32, String> {
                 let mut cmd = Command::new(&exe);
                 cmd.arg("nest")
                     .args(["--random", sc.preset])
-                    .args(["--count", &sc.count.to_string()])
+                    .args(match sc.fill {
+                        Some(f) => ["--fill".to_string(), f.to_string()],
+                        None => ["--count".to_string(), sc.count.to_string()],
+                    })
                     .args(["--build", &sc.build_mm.to_string()])
                     .args(["--voxel", &sc.voxel_um.to_string()])
                     .args(["--seed", &sc.seed.to_string()])

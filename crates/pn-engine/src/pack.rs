@@ -65,10 +65,9 @@ pub fn estimate_grid_bytes(params: &Params) -> u64 {
     let threads = params.threads.unwrap_or(8) as u64;
     // state (keep-out u16, occupancy, two snapshots), grid spectra and
     // fields (4 × 4n), per-thread correlation buffers (16n), mask spectra cache
-    n * (3 * 3 + 16) + threads * n * 16 + MASK_CACHE_BYTES as u64
+    n * (3 * 3 + 16) + threads * n * 16 + ((params.tuning.spectrum_cache_mb as u64) << 20)
 }
 
-const MASK_CACHE_BYTES: usize = 384 << 20;
 
 /// One orientation of one part on the packing grid.
 pub struct CPart {
@@ -364,6 +363,9 @@ struct Ctx {
     w_growth: f32,
     dmax: u8,
     keep_per_orientation: usize,
+    /// 0 = proximity for every orientation.
+    proximity_orientations: usize,
+    spectrum_cache_bytes: usize,
 }
 
 impl Ctx {
@@ -398,11 +400,11 @@ impl Ctx {
         let spec = Arc::new(spec);
         let bytes = spec.len() * 8;
         let mut c = self.mask_specs.lock().unwrap();
-        if c.0 + bytes > MASK_CACHE_BYTES {
+        if c.0 + bytes > self.spectrum_cache_bytes {
             c.1.clear();
             c.0 = 0;
         }
-        if c.1.insert(key, spec.clone()).is_none() {
+        if bytes <= self.spectrum_cache_bytes && c.1.insert(key, spec.clone()).is_none() {
             c.0 += bytes;
         }
         spec
@@ -529,78 +531,127 @@ fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
     drop(phi);
 
     let keep_n = ctx.keep_per_orientation;
-    let per: Vec<(Vec<(f32, usize, u32, u8)>, bool)> = fitting
-        .par_iter()
-        .map(|&ci| {
-            let cp = &cands[ci];
-            let p = cp.dims;
-            if p[2] > zs {
-                return (Vec::new(), false);
-            }
-            let mut bufs = ctx.take_bufs();
-            let fm = ctx.mask_spec(cp, &fft, &mut bufs);
-            bufs.a.clear();
-            bufs.a.resize(fft.real_len(), 0.0);
-            bufs.b.clear();
-            bufs.b.resize(fft.real_len(), 0.0);
-            let Bufs { a, b, work, tmp } = &mut bufs;
-            fft.correlate(&fm, &fk, work, tmp, a);
-            let (xr, yr, zr) = (g[0] - p[0], g[1] - p[1], zs - p[2]);
-            let mut any = false;
-            'scan: for z in 0..=zr {
-                for y in 0..=yr {
-                    let row = (z * nf[1] + y) * nf[0];
-                    if a[row..=row + xr].iter().any(|v| *v < 0.5) {
-                        any = true;
-                        break 'scan;
-                    }
-                }
-            }
-            let mut best: Vec<(f32, usize, u32, u8)> = Vec::new();
-            let mut trapped = false;
-            if any {
-                fft.correlate(&fm, &fd, work, tmp, b);
-                let inv_cells = 1.0 / cp.ncells.max(1) as f32;
-                let mut worst = f32::INFINITY;
-                for z in 0..=zr {
-                    let top = (z + p[2]) as f32;
-                    let hf = top / g[2] as f32;
-                    let zterm = ctx.p_height * hf * hf * hf + ctx.w_growth * (top - htop as f32).max(0.0);
-                    for y in 0..=yr {
-                        let row = (z * nf[1] + y) * nf[0];
-                        for x in 0..=xr {
-                            if a[row + x] >= 0.5 {
-                                continue;
-                            }
-                            let gi = ((z * g[1] + y) * g[0] + x) as u32;
-                            let mut s = b[row + x] * inv_cells + zterm;
-                            if let Some((seed, amp)) = noise {
-                                s += amp * hash01(seed ^ ((ci as u64) << 40) ^ gi as u64);
-                            }
-                            if best.len() < keep_n || s < worst {
-                                // Only positions the part can later be
-                                // removed from are candidates.
-                                let Some(esc) = st.escape(cp, [x as u16, y as u16, z as u16]) else {
-                                    trapped = true;
-                                    continue;
-                                };
-                                best.push((s, ci, gi, esc));
-                                if best.len() >= 2 * keep_n {
-                                    best.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.2.cmp(&r.2)));
-                                    best.truncate(keep_n);
-                                    worst = best.last().unwrap().0;
-                                }
-                            }
+    let zterm = |top: usize| -> f32 {
+        let hf = top as f32 / g[2] as f32;
+        ctx.p_height * hf * hf * hf + ctx.w_growth * (top as f32 - htop as f32).max(0.0)
+    };
+    // Pass 1: the collision map of one orientation, as a bitmap of free
+    // positions and the best height term any of them reaches.
+    let collide = |ci: usize, bufs: &mut Bufs| -> Option<(f32, Vec<u64>)> {
+        let cp = &cands[ci];
+        let p = cp.dims;
+        if p[2] > zs {
+            return None;
+        }
+        let fm = ctx.mask_spec(cp, &fft, bufs);
+        bufs.a.clear();
+        bufs.a.resize(fft.real_len(), 0.0);
+        let Bufs { a, work, tmp, .. } = bufs;
+        fft.correlate(&fm, &fk, work, tmp, a);
+        let (xr, yr, zr) = (g[0] - p[0], g[1] - p[1], zs - p[2]);
+        let mut free = vec![0u64; (g[0] * g[1] * zs).div_ceil(64)];
+        let mut lowest: Option<usize> = None;
+        for z in 0..=zr {
+            for y in 0..=yr {
+                let row = (z * nf[1] + y) * nf[0];
+                let base = (z * g[1] + y) * g[0];
+                for x in 0..=xr {
+                    if a[row + x] < 0.5 {
+                        free[(base + x) / 64] |= 1 << ((base + x) % 64);
+                        if lowest.is_none() {
+                            lowest = Some(z);
                         }
                     }
                 }
-                best.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.2.cmp(&r.2)));
-                best.truncate(keep_n);
             }
-            ctx.give_bufs(bufs);
-            (best, trapped)
-        })
-        .collect();
+        }
+        lowest.map(|z| (zterm(z + p[2]), free))
+    };
+    // Pass 2: score the free positions of one orientation by proximity and
+    // height, keeping the best few it can be removed from.
+    let score = |ci: usize, free: &[u64], bufs: &mut Bufs| -> (Vec<(f32, usize, u32, u8)>, bool) {
+        let cp = &cands[ci];
+        let p = cp.dims;
+        let fm = ctx.mask_spec(cp, &fft, bufs);
+        bufs.b.clear();
+        bufs.b.resize(fft.real_len(), 0.0);
+        let Bufs { b, work, tmp, .. } = bufs;
+        fft.correlate(&fm, &fd, work, tmp, b);
+        let (xr, yr, zr) = (g[0] - p[0], g[1] - p[1], zs - p[2]);
+        let inv_cells = 1.0 / cp.ncells.max(1) as f32;
+        let mut best: Vec<(f32, usize, u32, u8)> = Vec::new();
+        let mut trapped = false;
+        let mut worst = f32::INFINITY;
+        for z in 0..=zr {
+            let zt = zterm(z + p[2]);
+            for y in 0..=yr {
+                let row = (z * nf[1] + y) * nf[0];
+                let base = (z * g[1] + y) * g[0];
+                for x in 0..=xr {
+                    let gi = base + x;
+                    if free[gi / 64] >> (gi % 64) & 1 == 0 {
+                        continue;
+                    }
+                    let mut s = b[row + x] * inv_cells + zt;
+                    if let Some((seed, amp)) = noise {
+                        s += amp * hash01(seed ^ ((ci as u64) << 40) ^ gi as u64);
+                    }
+                    if best.len() < keep_n || s < worst {
+                        // Only positions the part can later be removed from
+                        // are candidates.
+                        let Some(esc) = st.escape(cp, [x as u16, y as u16, z as u16]) else {
+                            trapped = true;
+                            continue;
+                        };
+                        best.push((s, ci, gi as u32, esc));
+                        if best.len() >= 2 * keep_n {
+                            best.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.2.cmp(&r.2)));
+                            best.truncate(keep_n);
+                            worst = best.last().unwrap().0;
+                        }
+                    }
+                }
+            }
+        }
+        best.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.2.cmp(&r.2)));
+        best.truncate(keep_n);
+        (best, trapped)
+    };
+    let limit = ctx.proximity_orientations;
+    let per: Vec<(Vec<(f32, usize, u32, u8)>, bool)> = if limit == 0 || fitting.len() <= limit {
+        fitting
+            .par_iter()
+            .map(|&ci| {
+                let mut bufs = ctx.take_bufs();
+                let out = match collide(ci, &mut bufs) {
+                    Some((_, free)) => score(ci, &free, &mut bufs),
+                    None => (Vec::new(), false),
+                };
+                ctx.give_bufs(bufs);
+                out
+            })
+            .collect()
+    } else {
+        let mut maps: Vec<(f32, usize, Vec<u64>)> = fitting
+            .par_iter()
+            .filter_map(|&ci| {
+                let mut bufs = ctx.take_bufs();
+                let out = collide(ci, &mut bufs).map(|(z, free)| (z, ci, free));
+                ctx.give_bufs(bufs);
+                out
+            })
+            .collect();
+        maps.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.1.cmp(&r.1)));
+        maps.truncate(limit);
+        maps.par_iter()
+            .map(|(_, ci, free)| {
+                let mut bufs = ctx.take_bufs();
+                let out = score(*ci, free, &mut bufs);
+                ctx.give_bufs(bufs);
+                out
+            })
+            .collect()
+    };
 
     let saw_trapped = per.iter().any(|p| p.1);
     let mut all: Vec<(f32, usize, u32, u8)> = per.into_iter().flat_map(|p| p.0).collect();
@@ -702,10 +753,12 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
         plans: Mutex::new(HashMap::new()),
         mask_specs: Mutex::new((0, HashMap::new())),
         bufs: Mutex::new(Vec::new()),
-        p_height: 12.0 * geo.g[2] as f32,
-        w_growth: 6.0,
-        dmax: 12,
-        keep_per_orientation: 24,
+        p_height: params.tuning.height_weight * geo.g[2] as f32,
+        w_growth: params.tuning.growth_weight,
+        dmax: params.tuning.distance_cap.max(1),
+        keep_per_orientation: params.tuning.candidates.max(1) as usize,
+        proximity_orientations: params.tuning.proximity_orientations as usize,
+        spectrum_cache_bytes: (params.tuning.spectrum_cache_mb as usize) << 20,
     };
 
     // Largest first, within priority.
@@ -727,7 +780,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
         let bv = params.build_volume_mm;
         (st.placed.len(), h_mm, if h_mm > 0.0 { vol / (bv[0] * bv[1] * h_mm) } else { 0.0 })
     };
-    let search_deadline = params.time_budget_s * 0.5;
+    let search_deadline = params.time_budget_s * params.tuning.search_time_share.clamp(0.05, 0.9) as f64;
     let mut stop = StopReason::SinglePass;
     let mut rounds = 0u32;
 
@@ -786,8 +839,9 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
             let snapshot = st.clone();
             let snapshot_reasons = reasons.clone();
             let h = st.height();
-            let band = ((0.08 + 0.37 * rng.unit()) * h as f64).ceil().max(1.0) as usize;
-            let limit = ((st.placed.len() as f64 * 0.4).ceil() as usize).max(3);
+            let (b0, b1) = (params.tuning.lift_band_min as f64, params.tuning.lift_band_max.max(params.tuning.lift_band_min) as f64);
+            let band = ((b0 + (b1 - b0) * rng.unit()) * h as f64).ceil().max(1.0) as usize;
+            let limit = ((st.placed.len() as f64 * params.tuning.lift_limit as f64).ceil() as usize).max(3);
             let mut lifted: Vec<u32> = Vec::new();
             let mut pi = st.placed.len();
             while pi > 0 {
@@ -814,7 +868,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
                 })
                 .collect();
             keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
-            let noise = Some((rng.next(), 0.35f32));
+            let noise = Some((rng.next(), params.tuning.noise));
             let mut aborted = false;
             for (_, _, inst) in keyed {
                 if ctl.cancelled() || ctl.elapsed() > search_deadline {
