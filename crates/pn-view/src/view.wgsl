@@ -78,8 +78,8 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     var base = in.color;
     if (selected) {
-        // Brighter, pulled towards the accent colour.
-        base = mix(base, g.accent.rgb, 0.38) * 1.12 + vec3<f32>(0.03);
+        // Brighter and pulled a little towards the accent colour; the outline does the rest.
+        base = mix(base, g.accent.rgb, 0.20) * 1.20 + vec3<f32>(0.05);
     } else if (hovered) {
         base = base * 1.14 + vec3<f32>(0.012);
     }

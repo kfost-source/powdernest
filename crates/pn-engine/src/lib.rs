@@ -15,6 +15,7 @@ pub mod pipeline;
 pub mod prep;
 pub mod refine;
 pub mod rule;
+pub mod selftest;
 pub mod shapes;
 pub mod vox;
 

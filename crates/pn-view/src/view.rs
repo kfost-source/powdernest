@@ -171,7 +171,7 @@ impl Viewport {
 
     /// Triangles submitted per frame (all instances).
     pub fn drawn_triangles(&self) -> u64 {
-        self.gfx.list().triangle_count()
+        self.gfx.triangle_count()
     }
 
     fn apply_bounds(&mut self) {

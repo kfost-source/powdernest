@@ -1,6 +1,7 @@
 //! `pnest`: the PowderNest command line.
 
 mod args;
+mod bench;
 
 use args::Args;
 use pn_engine::pipeline::{self, NestOptions, PackerKind, Progress};
@@ -16,6 +17,9 @@ USAGE
   pnest verify MANIFEST               re-import the parts of an exported job and verify its layout
   pnest replay MANIFEST               nest again from a manifest and compare with its layout
   pnest generate [options]            write random parts to disk (--preset, --count, --seed, --build, --out, --format stl|3mf)
+  pnest bench [--set S] [--repeat N] [--out DIR] [--label L]
+                                      run benchmark scenarios (sets: small, reference, stress, scenarios, presets, tuning, heldout, all)
+  pnest selftest [--json]             generate, nest, verify and export a small seeded job and compare with the expected result
   pnest info                          show the detected hardware and defaults
   pnest help
 
@@ -79,6 +83,8 @@ fn run(argv: Vec<String>) -> Result<i32, String> {
         "verify" => cmd_verify(&mut args),
         "replay" => cmd_replay(&mut args),
         "generate" => cmd_generate(&mut args),
+        "selftest" => cmd_selftest(&mut args),
+        "bench" => bench::cmd_bench(&mut args),
         other => Err(format!("unknown command '{other}'. Run 'pnest help'.")),
     }
 }
@@ -382,4 +388,25 @@ pub fn print_summary(out: &pn_engine::NestOutcome, job: &Job) {
             println!("                  … and {} more", out.layout.unplaced.len() - 12);
         }
     }
+}
+
+fn cmd_selftest(args: &mut Args) -> Result<i32, String> {
+    let json = args.flag("--json");
+    args.finish()?;
+    let rep = pn_engine::selftest::run(&|step| {
+        if !json {
+            eprintln!("… {step}");
+        }
+    });
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+    } else {
+        println!();
+        for c in &rep.checks {
+            println!("{}  {:<10} {:>6.2} s  {}", if c.pass { "PASS" } else { "FAIL" }, c.name, c.seconds, c.detail);
+        }
+        println!();
+        println!("Self-test {} in {:.1} s (PowderNest {})", if rep.pass { "PASSED" } else { "FAILED" }, rep.seconds, rep.version);
+    }
+    Ok(if rep.pass { 0 } else { 1 })
 }

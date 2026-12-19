@@ -199,3 +199,29 @@ fn concavity_nesting_can_be_switched_off() {
     assert!(inside(&on) > 0, "with nesting on, cubes should use the pocket");
     assert_eq!(inside(&off), 0, "with nesting off, no cube may sit inside the block");
 }
+
+/// Regression: found on the first Reference-scale run. Refinement of a large
+/// part picks the regions to test from its downward-facing surface; a box
+/// whose bottom face lies exactly on a cell boundary touched no open cell,
+/// so its underside was never tested and it was slid into the part below.
+/// The verifier caught it; the packer must not produce it.
+#[test]
+fn large_aligned_boxes_are_not_slid_into_each_other() {
+    let build = [40.0, 40.0, 60.0];
+    let mut p = params(50, build, 20, 20, 0);
+    p.rotation_mode = RotationMode::None;
+    let cube = |sx: i32, sy: i32, sz: i32| {
+        let v = vec![[0, 0, 0], [sx, 0, 0], [sx, sy, 0], [0, sy, 0], [0, 0, sz], [sx, 0, sz], [sx, sy, sz], [0, sy, sz]];
+        let t = vec![[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+        pn_model::Mesh { vertices: v, triangles: t }
+    };
+    // 30 x 30 x 12 mm: 600 x 600 x 240 voxels, far more than one window
+    let mut slab = pn_model::PartEntry::new("slab", cube(30_000_000, 30_000_000, 12_000_000), Default::default());
+    slab.quantity = 3;
+    let job = Job { parts: vec![slab] };
+    let out = run(&job, &p, PackerKind::TrueShape);
+    assert_eq!(out.metrics.parts_placed, 3);
+    // three slabs with exactly the requested 1.0 mm between them
+    assert_eq!(out.metrics.min_gap_linear, Some(20));
+    assert_eq!(out.metrics.build_height_voxels, 3 * 240 + 2 * 20);
+}

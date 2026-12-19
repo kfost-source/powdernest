@@ -52,6 +52,9 @@ pub fn choose_geometry(params: &Params) -> Geometry {
     while k > 1 && ((u[0] / (k - 1)) as f64 * (u[1] / (k - 1)) as f64 * (u[2] / (k - 1)) as f64) <= target {
         k -= 1;
     }
+    // A cell size with only small prime factors gives the refinement stage
+    // a gentle chain of nested levels (k/2, k/4, … 1).
+    k = (good_size(k as usize) as i64).min(u[0].min(u[1]).min(u[2]).max(1));
     Geometry { k, cell_nm: k * grid.voxel_nm, origin: m, g: [(u[0] / k).max(1) as usize, (u[1] / k).max(1) as usize, (u[2] / k).max(1) as usize] }
 }
 

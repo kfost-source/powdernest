@@ -28,6 +28,19 @@ fn write_png(name: &str, width: u32, height: u32, rgba: &[u8]) -> PathBuf {
     path
 }
 
+/// A crop of the picture, enlarged without filtering, to judge line quality by eye.
+fn write_zoom(name: &str, img: &[u8], x0: u32, y0: u32, w: u32, h: u32, factor: u32) {
+    let mut out = vec![0u8; (w * factor * h * factor * 4) as usize];
+    for y in 0..h * factor {
+        for x in 0..w * factor {
+            let src = (((y0 + y / factor) * W + x0 + x / factor) * 4) as usize;
+            let dst = ((y * w * factor + x) * 4) as usize;
+            out[dst..dst + 4].copy_from_slice(&img[src..src + 4]);
+        }
+    }
+    println!("wrote {}", write_png(name, w * factor, h * factor, &out).display());
+}
+
 fn is_background(px: &[u8]) -> bool {
     (0..3).all(|k| (px[k] as i32 - BACKGROUND_SRGB[k] as i32).abs() <= 2)
 }
@@ -87,6 +100,8 @@ fn offscreen_views() {
     let Some(iso) = render(&scene, ViewPreset::Iso, None, selected) else { return };
     check("iso", &iso);
     println!("wrote {}", write_png("iso.png", W, H, &iso).display());
+    write_zoom("iso_zoom_selected.png", &iso, 560, 300, 240, 160, 4);
+    write_zoom("iso_zoom_origin.png", &iso, 340, 500, 240, 160, 4);
 
     let top = render(&scene, ViewPreset::Top, None, selected).expect("top view");
     check("top", &top);

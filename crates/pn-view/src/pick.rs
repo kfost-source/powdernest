@@ -148,6 +148,7 @@ impl Bvh {
         Bvh { nodes, tris }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn triangle_count(&self) -> usize {
         self.tris.len()
     }

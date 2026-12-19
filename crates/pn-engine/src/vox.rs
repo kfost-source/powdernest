@@ -16,9 +16,11 @@ use pn_model::Mesh;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
     None,
-    /// Cells touched by any triangle.
+    /// Cells whose closed box is touched by any triangle.
     All,
-    /// Cells touched by a triangle whose normal points downward (n.z < 0).
+    /// Cells whose closed box is touched by a triangle whose normal points
+    /// downward (n.z < 0). Closed cells matter: a face lying exactly on a
+    /// cell boundary touches no open cell at all.
     Down,
 }
 
@@ -144,47 +146,84 @@ impl Solid {
             let hi = [p[0][0].max(p[1][0]).max(p[2][0]), p[0][1].max(p[1][1]).max(p[2][1]), p[0][2].max(p[1][2]).max(p[2][2])];
 
             // ---- (a) cells the triangle passes through -------------------
-            // open cell i meets [lo,hi] iff i·c < hi and (i+1)·c > lo
-            let i_min = fdiv(lo[0], c).max(ox);
-            let i_max = (-fdiv(-hi[0], c) - 1).min(ox + nx - 1);
-            let j_min = fdiv(lo[1], c).max(oy);
-            let j_max = (-fdiv(-hi[1], c) - 1).min(oy + ny - 1);
-            let k_min = fdiv(lo[2], c).max(oz);
-            let k_max = (-fdiv(-hi[2], c) - 1).min(oz + nz - 1);
-            if i_min <= i_max && j_min <= j_max && k_min <= k_max {
-                let na = n[0] * p[0][0] + n[1] * p[0][1] + n[2] * p[0][2];
-                let mut smin = 0i128;
-                let mut smax = 0i128;
-                for a in 0..3 {
-                    let v = n[a] * c;
-                    if v < 0 {
-                        smin += v;
+            // Occupancy uses open cells (decision 5). The optional surface
+            // output uses closed cells, so that a face lying exactly on a
+            // cell boundary still marks the cells on both sides of it.
+            let na = n[0] * p[0][0] + n[1] * p[0][1] + n[2] * p[0][2];
+            let mut smin = 0i128;
+            let mut smax = 0i128;
+            for a in 0..3 {
+                let v = n[a] * c;
+                if v < 0 {
+                    smin += v;
+                } else {
+                    smax += v;
+                }
+            }
+            // Edge functions of the three projections. For projection
+            // dropping axis k with (u,w) = (k+1,k+2): value at the most
+            // favourable corner of cell (i,j,k) is
+            //   ca·u0 + cb·w0 + cc   (cc includes max(0,ca)·c + max(0,cb)·c)
+            let mut edges: [[(i128, i128, i128); 3]; 3] = [[(0, 0, 0); 3]; 3];
+            for k in 0..3 {
+                if n[k] == 0 {
+                    continue;
+                }
+                let (u, w) = ((k + 1) % 3, (k + 2) % 3);
+                let sg: i128 = if n[k] > 0 { 1 } else { -1 };
+                for e in 0..3 {
+                    let a = p[e];
+                    let b = p[(e + 1) % 3];
+                    let du = b[u] - a[u];
+                    let dw = b[w] - a[w];
+                    let ca = -sg * dw;
+                    let cb = sg * du;
+                    let cc = sg * (dw * a[u] - du * a[w]) + ca.max(0) * c + cb.max(0) * c;
+                    edges[k][e] = (ca, cb, cc);
+                }
+            }
+            let want_surf = match surface {
+                Surface::None => false,
+                Surface::All => true,
+                Surface::Down => n[2] < 0,
+            };
+            for pass in 0..2 {
+                let closed = pass == 1;
+                if closed && !want_surf {
+                    break;
+                }
+                // cells whose (open | closed) box meets [lo,hi] along each axis
+                let rng = |a: usize, o: i128, n_: i128| -> (i128, i128) {
+                    if closed {
+                        ((-fdiv(-lo[a], c) - 1).max(o), fdiv(hi[a], c).min(o + n_ - 1))
                     } else {
-                        smax += v;
+                        (fdiv(lo[a], c).max(o), (-fdiv(-hi[a], c) - 1).min(o + n_ - 1))
                     }
+                };
+                let (i_min, i_max) = rng(0, ox, nx);
+                let (j_min, j_max) = rng(1, oy, ny);
+                let (k_min, k_max) = rng(2, oz, nz);
+                if i_min > i_max || j_min > j_max || k_min > k_max {
+                    continue;
                 }
-                // Edge functions of the three projections. For projection
-                // dropping axis k with (u,w) = (k+1,k+2): value at the most
-                // favourable corner of cell (i,j,k) is
-                //   ca·u0 + cb·w0 + cc + max(0,ca)·c + max(0,cb)·c  (> 0 to overlap)
-                let mut edges: [[(i128, i128, i128); 3]; 3] = [[(0, 0, 0); 3]; 3];
-                for k in 0..3 {
-                    if n[k] == 0 {
-                        continue;
+                // slope·i + rest > 0   (>= 0 for closed cells)
+                let cut = |slope: i128, rest: i128, a: &mut i128, b: &mut i128| -> bool {
+                    if slope == 0 {
+                        if closed {
+                            rest >= 0
+                        } else {
+                            rest > 0
+                        }
+                    } else if slope > 0 {
+                        // i > -rest/slope   (i >= for closed)
+                        *a = (*a).max(if closed { -fdiv(rest, slope) } else { fdiv(-rest, slope) + 1 });
+                        true
+                    } else {
+                        // i < rest/(-slope)   (i <= for closed)
+                        *b = (*b).min(if closed { fdiv(rest, -slope) } else { -fdiv(-rest, -slope) - 1 });
+                        true
                     }
-                    let (u, w) = ((k + 1) % 3, (k + 2) % 3);
-                    let sg: i128 = if n[k] > 0 { 1 } else { -1 };
-                    for e in 0..3 {
-                        let a = p[e];
-                        let b = p[(e + 1) % 3];
-                        let du = b[u] - a[u];
-                        let dw = b[w] - a[w];
-                        let ca = -sg * dw;
-                        let cb = sg * du;
-                        let cc = sg * (dw * a[u] - du * a[w]) + ca.max(0) * c + cb.max(0) * c;
-                        edges[k][e] = (ca, cb, cc);
-                    }
-                }
+                };
                 for k in k_min..=k_max {
                     'rows: for j in j_min..=j_max {
                         let (y0, z0) = (j * c, k * c);
@@ -192,28 +231,15 @@ impl Solid {
                         if n[0] != 0 {
                             for e in 0..3 {
                                 let (ca, cb, cc) = edges[0][e];
-                                if ca * y0 + cb * z0 + cc <= 0 {
+                                let v = ca * y0 + cb * z0 + cc;
+                                if v < 0 || (!closed && v == 0) {
                                     continue 'rows;
                                 }
                             }
                         }
                         let mut a = i_min;
                         let mut b = i_max;
-                        // slope·i + rest > 0
-                        let cut = |slope: i128, rest: i128, a: &mut i128, b: &mut i128| -> bool {
-                            if slope == 0 {
-                                rest > 0
-                            } else if slope > 0 {
-                                // i > -rest/slope
-                                *a = (*a).max(fdiv(-rest, slope) + 1);
-                                true
-                            } else {
-                                // i < rest/(-slope)
-                                *b = (*b).min(-fdiv(-rest, -slope) - 1);
-                                true
-                            }
-                        };
-                        // plane: min < 0 < max over the cell
+                        // plane: min < 0 < max over the cell (<=, >= for closed)
                         let r = n[1] * y0 + n[2] * z0 - na;
                         let px = n[0] * c;
                         if !cut(px, r + smax, &mut a, &mut b) || !cut(-px, -(r + smin), &mut a, &mut b) {
@@ -238,11 +264,13 @@ impl Solid {
                             }
                         }
                         if a <= b {
-                            out.set_range((j - oy) as usize, (k - oz) as usize, (a - ox) as usize, (b - ox + 1) as usize);
-                            if let Some(sf) = surf.as_mut() {
-                                if surface == Surface::All || n[2] < 0 {
-                                    sf.set_range((j - oy) as usize, (k - oz) as usize, (a - ox) as usize, (b - ox + 1) as usize);
+                            let (y, z, x0, x1) = ((j - oy) as usize, (k - oz) as usize, (a - ox) as usize, (b - ox + 1) as usize);
+                            if closed {
+                                if let Some(sf) = surf.as_mut() {
+                                    sf.set_range(y, z, x0, x1);
                                 }
+                            } else {
+                                out.set_range(y, z, x0, x1);
                             }
                         }
                     }

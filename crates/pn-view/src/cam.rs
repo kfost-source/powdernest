@@ -158,6 +158,7 @@ impl Camera {
     }
 
     /// Inverse of [`Self::project`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn unproject(&self, px: [f32; 2], depth: f32, size: [f32; 2]) -> Option<V3> {
         if !(size[0] > 0.0 && size[1] > 0.0) {
             return None;

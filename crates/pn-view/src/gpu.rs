@@ -52,7 +52,7 @@ impl Globals {
             view_proj: cam.view_proj(w / h),
             eye: [e[0], e[1], e[2], 2.0 * (FOV_Y * 0.5).tan() / h],
             viewport: [w, h, if encode_srgb { 1.0 } else { 0.0 }, 0.0],
-            params: [2.0 * scale, scale, 0.0, 0.0],
+            params: [OUTLINE_WIDTH * scale, scale, 0.0, 0.0],
             clip: [clip.unwrap_or(0.0), if clip.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0],
             key: [key[0], key[1], key[2], 0.60],
             fill: [fill[0], fill[1], fill[2], 0.16],
@@ -80,6 +80,9 @@ struct LineInst {
     /// Screen offsets of both ends, points (x right, y up).
     off: [f32; 4],
 }
+
+/// Width of the selection outline in points.
+const OUTLINE_WIDTH: f32 = 3.0;
 
 const FLAG_SELECTED: u32 = 1;
 const FLAG_HOVERED: u32 = 2;
@@ -377,12 +380,6 @@ pub(crate) struct DrawList {
     draw_labels: bool,
 }
 
-impl DrawList {
-    pub fn triangle_count(&self) -> u64 {
-        self.batches.iter().map(|b| (b.index_count as u64 / 3) * (b.instances.end - b.instances.start) as u64).sum()
-    }
-}
-
 /// Issue the draw calls. Viewport and scissor are whatever the caller has set.
 pub(crate) fn draw(p: &Pipelines, d: &DrawList, rp: &mut wgpu::RenderPass<'_>) {
     rp.set_bind_group(0, &d.bind, &[]);
@@ -628,6 +625,11 @@ impl Gfx {
 
     pub fn item_count(&self) -> usize {
         self.items.len()
+    }
+
+    /// Triangles drawn per frame, all instances counted.
+    pub fn triangle_count(&self) -> u64 {
+        self.items.iter().map(|it| self.meshes[it.mesh].bufs.as_ref().map_or(0, |b| b.index_count as u64 / 3)).sum()
     }
 
     /// Replace the scene. Meshes that are the same `Arc` as before keep their GPU buffers

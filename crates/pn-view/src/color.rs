@@ -15,6 +15,7 @@ pub fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn linear_to_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.003_130_8 {
@@ -33,11 +34,13 @@ pub fn srgb8_to_linear(c: [u8; 3]) -> [f32; 3] {
 }
 
 /// Relative luminance (WCAG) of a linear RGB colour.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn luminance(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
 /// WCAG contrast ratio between two linear RGB colours.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
@@ -56,6 +59,7 @@ fn oklab_to_linear(lab: [f64; 3]) -> [f64; 3] {
 }
 
 /// Linear RGB → OKLab (perceptually uniform; used to measure how far apart two colours are).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn linear_to_oklab(c: [f32; 3]) -> [f32; 3] {
     let (r, g, b) = (c[0] as f64, c[1] as f64, c[2] as f64);
     let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
