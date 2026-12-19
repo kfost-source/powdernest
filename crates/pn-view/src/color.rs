@@ -153,8 +153,8 @@ mod tests {
             let lab = linear_to_oklab(c);
             let chroma = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
             assert!(lab[0] > 0.6 && chroma < 0.16, "colour {i}: L {} C {}", lab[0], chroma);
-            for j in i + 1..cols.len() {
-                let d = dist(c, cols[j]);
+            for (j, other) in cols.iter().enumerate().skip(i + 1) {
+                let d = dist(c, *other);
                 if d < min.0 {
                     min = (d, i, j);
                 }

@@ -214,8 +214,12 @@ impl Viewport {
 
         let local = |p: egui::Pos2| [p.x - rect.min.x, p.y - rect.min.y];
 
+        // egui may run the ui code twice for one frame (a discarded first pass); pointer deltas
+        // and clicks are the same in both passes and must only be applied once.
+        let first_pass = ui.ctx().current_pass_index() == 0;
+
         // --- Camera ---------------------------------------------------------------------
-        if resp.dragged() {
+        if first_pass && resp.dragged() {
             let delta = resp.drag_delta();
             let (primary, secondary, middle, shift) = ui.input(|i| {
                 (
@@ -233,7 +237,7 @@ impl Viewport {
                 }
             }
         }
-        if let Some(p) = resp.hover_pos() {
+        if let Some(p) = resp.hover_pos().filter(|_| first_pass) {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta()));
             let mut factor = 1.0f32;
             if scroll.y != 0.0 && scroll.y.is_finite() {
@@ -250,7 +254,7 @@ impl Viewport {
         }
 
         // --- Click / double click ----------------------------------------------------------
-        if resp.clicked() {
+        if first_pass && resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 let hit = self.pick(local(p), size);
                 out.clicked = Some(hit.map(|h| h.id));

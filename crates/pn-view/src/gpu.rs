@@ -888,6 +888,76 @@ mod tests {
         assert!(smooth_normals(&bad).iter().all(|n| *n == [0.0; 3]));
     }
 
+    /// Picking against a whole scene: boxes first, then triangles, nearest hit, clip plane.
+    #[test]
+    fn scene_picking_honours_the_clip_plane() {
+        let (device, queue) = match crate::off::device() {
+            Ok(d) => d,
+            Err(e) if std::env::var_os("PN_VIEW_SKIP_GPU").is_some() => {
+                eprintln!("skipping: {e}");
+                return;
+            }
+            Err(e) => panic!("no graphics device: {e}"),
+        };
+        let cfg = PassCfg { color: wgpu::TextureFormat::Rgba8Unorm, depth: wgpu::TextureFormat::Depth32Float, samples: 4 };
+        let mut gfx = Gfx::new(device, queue, cfg, false);
+        let scene = shapes::demo_scene();
+        gfx.set_scene(&scene);
+        assert_eq!(gfx.item_count(), 13);
+        assert_eq!(gfx.triangle_count(), 7 * 12 + 6 * (2 * 96 * 47));
+
+        let down = [0.0, 0.0, -1.0];
+        // Part 9 is a sphere (centre 20,20,55, radius 15) resting on part 0 (a box up to z = 40).
+        let hit = gfx.pick([20.0, 12.0, 200.0], down, None).expect("hit from above");
+        let top = 55.0 + (225.0f32 - 64.0).sqrt();
+        assert_eq!(hit.id, 9);
+        assert!((hit.t - (200.0 - top)).abs() < 0.05, "t = {}", hit.t);
+        // Clipped at 50 mm the ray enters through the cut and lands on the inside of the sphere.
+        let hit = gfx.pick([20.0, 12.0, 200.0], down, Some(50.0)).expect("hit through the cut");
+        let bottom = 55.0 - (225.0f32 - 64.0).sqrt();
+        assert_eq!(hit.id, 9);
+        assert!((hit.t - (200.0 - bottom)).abs() < 0.05, "t = {}", hit.t);
+        // Clipped just below the sphere, the box underneath is hit.
+        let hit = gfx.pick([20.0, 12.0, 200.0], down, Some(41.0)).expect("hit below the sphere");
+        assert_eq!(hit.id, 0);
+        assert!((hit.t - 160.0).abs() < 1e-3);
+        // Clipped below everything in that column: nothing.
+        assert_eq!(gfx.pick([20.0, 12.0, 200.0], down, Some(-1.0)), None);
+        // A column with no part, and a ray that leaves the scene.
+        assert_eq!(gfx.pick([2.0, 50.0, 200.0], down, None), None);
+        assert_eq!(gfx.pick([20.0, 12.0, 200.0], [0.0, 0.0, 1.0], None), None);
+        // A horizontal ray along +X at y = 20, z = 20 meets part 0 first (its -X face at x = 5).
+        let hit = gfx.pick([-50.0, 20.0, 20.0], [1.0, 0.0, 0.0], None).expect("side hit");
+        assert_eq!(hit.id, 0);
+        assert!((hit.t - 55.0).abs() < 1e-3);
+        // The rotated box (part 12) is found through its transform: straight down on its axis.
+        let hit = gfx.pick([82.0, 84.0, 200.0], down, None).expect("rotated box");
+        assert_eq!(hit.id, 12);
+        assert!((hit.t - 123.0).abs() < 1e-3);
+        // Degenerate rays never panic.
+        assert_eq!(gfx.pick([f32::NAN, 0.0, 0.0], down, None), None);
+        assert_eq!(gfx.pick([0.0; 3], [0.0; 3], Some(f32::NAN)), None);
+
+        // Highlight state only costs an upload when it changes.
+        gfx.refresh(Some(9), None);
+        let a = gfx.list();
+        gfx.refresh(Some(9), None);
+        assert!(Arc::ptr_eq(&a, &gfx.list()), "an unchanged highlight must not rebuild the draw list");
+        gfx.refresh(Some(9), Some(3));
+        assert!(!Arc::ptr_eq(&a, &gfx.list()));
+        // Same camera, same uniform: nothing is written.
+        let cam = Camera::framing(gfx.volume(), crate::ViewPreset::Iso, 1.6);
+        let g = Globals::new(&cam, [1280.0, 800.0], 1.0, None, true);
+        assert!(gfx.write_globals(&g));
+        assert!(!gfx.write_globals(&g));
+
+        // Replacing the scene with the same meshes keeps their GPU buffers.
+        let before: Vec<*const MeshEntry> = gfx.meshes.iter().map(Arc::as_ptr).collect();
+        gfx.set_scene(&scene);
+        let after: Vec<*const MeshEntry> = gfx.meshes.iter().map(Arc::as_ptr).collect();
+        assert_eq!(before, after);
+    }
+
     #[test]
     fn line_set_is_sane() {
         for v in [[100.0, 100.0, 100.0], [300.0, 250.0, 320.0], [10.0, 10.0, 10.0], [0.0, f32::NAN, -5.0], [1.0e9, 5.0, 5.0]] {

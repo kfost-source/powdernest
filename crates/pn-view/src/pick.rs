@@ -297,7 +297,7 @@ mod tests {
             for t in valid_triangles(&mesh) {
                 let p = &mesh.positions;
                 if let Some(th) = ray_triangle(o, d, p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]) {
-                    if th >= 0.0 && slow.map_or(true, |s| th < s) {
+                    if th >= 0.0 && slow.is_none_or(|s| th < s) {
                         slow = Some(th);
                     }
                 }

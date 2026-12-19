@@ -64,6 +64,11 @@
 //! }
 //! ```
 
+// `!(a > b)` is used on purpose throughout: unlike `a <= b` it is also true for NaN, which is
+// how odd input (NaN sizes, degenerate triangles) is rejected without panicking.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 mod cam;
 mod color;
 mod gpu;

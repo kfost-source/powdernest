@@ -4,6 +4,8 @@
 //! The pictures go to `$PN_VIEW_SHOTS` if set, otherwise to `<temp dir>/pn-view-shots`.
 //! Set `PN_VIEW_SKIP_GPU=1` to skip on a machine without any graphics adapter.
 
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 use std::path::PathBuf;
 
 use pn_view::{part_color, render_offscreen, shapes, Scene, ViewPreset, BACKGROUND_SRGB};
@@ -110,6 +112,10 @@ fn offscreen_views() {
     let clip = render(&scene, ViewPreset::Iso, Some(50.0), selected).expect("clipped view");
     check("iso_clip", &clip);
     println!("wrote {}", write_png("iso_clip.png", W, H, &clip).display());
+
+    let top_clip = render(&scene, ViewPreset::Top, Some(50.0), selected).expect("clipped top view");
+    check("top_clip", &top_clip);
+    println!("wrote {}", write_png("top_clip.png", W, H, &top_clip).display());
 
     for (name, preset) in [("front.png", ViewPreset::Front), ("right.png", ViewPreset::Right)] {
         let img = render(&scene, preset, None, None).expect("side view");

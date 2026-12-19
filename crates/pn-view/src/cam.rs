@@ -356,8 +356,6 @@ mod tests {
     fn zoom_keeps_cursor_point_and_survives_odd_input() {
         let mut cam = Camera::framing([100.0, 100.0, 100.0], ViewPreset::Iso, 1.6);
         let cursor = [900.0, 200.0];
-        let before = cam.unproject(cursor, 0.5, SIZE).unwrap();
-        let _ = before;
         // The point on the pivot plane under the cursor stays put.
         let k = cam.units_per_px(SIZE[1]);
         let (r, u, _) = cam.basis();

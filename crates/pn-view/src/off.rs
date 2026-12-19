@@ -34,7 +34,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 }
 
 /// One headless device for the whole process, created on first use.
-fn device() -> Result<(wgpu::Device, wgpu::Queue), String> {
+pub(crate) fn device() -> Result<(wgpu::Device, wgpu::Queue), String> {
     static DEVICE: OnceLock<Result<(wgpu::Device, wgpu::Queue), String>> = OnceLock::new();
     DEVICE
         .get_or_init(|| {
@@ -193,4 +193,61 @@ pub fn render_offscreen(
         px[3] = 255;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::linear_to_srgb;
+    use crate::shapes;
+
+    /// Colour of the pixel a world point projects to.
+    fn pixel_at(img: &[u8], w: u32, h: u32, cam: &Camera, p: [f32; 3]) -> [u8; 3] {
+        let s = cam.project(p, [w as f32, h as f32]).expect("point in view");
+        let (x, y) = ((s[0] as u32).min(w - 1), (s[1] as u32).min(h - 1));
+        let i = ((y * w + x) * 4) as usize;
+        [img[i], img[i + 1], img[i + 2]]
+    }
+
+    fn srgb8(c: [f32; 3], k: f32) -> [f32; 3] {
+        [linear_to_srgb(c[0] * k) * 255.0, linear_to_srgb(c[1] * k) * 255.0, linear_to_srgb(c[2] * k) * 255.0]
+    }
+
+    fn far(a: [u8; 3], b: [f32; 3]) -> f32 {
+        (0..3).map(|k| (a[k] as f32 - b[k]).abs()).fold(0.0, f32::max)
+    }
+
+    /// In the demo scene part 12 stands exactly on top of part 8 and is cut by a clip plane at
+    /// 50 mm. Looking straight down into the cut, we must see the dark interior of part 12 and
+    /// not the (coplanar) top face of part 8 through it; outside the cut, parts are lit.
+    #[test]
+    fn cut_shows_the_parts_own_interior() {
+        let scene = shapes::demo_scene();
+        let (w, h) = (640u32, 400u32);
+        let img = match render_offscreen(&scene, w, h, ViewPreset::Top, Some(50.0), None) {
+            Ok(img) => img,
+            Err(e) if std::env::var_os("PN_VIEW_SKIP_GPU").is_some() => {
+                eprintln!("skipping: {e}");
+                return;
+            }
+            Err(e) => panic!("offscreen rendering failed: {e}"),
+        };
+        let cam = Camera::framing(scene.build_volume_mm, ViewPreset::Top, w as f32 / h as f32);
+
+        // Centre of part 12's footprint, at the height of the surface it stands on.
+        let inside = pixel_at(&img, w, h, &cam, [82.0, 84.0, 45.0]);
+        let interior = srgb8(scene.items[12].color, 0.30);
+        assert!(far(inside, interior) < 12.0, "cut interior of part 12 is {inside:?}, expected about {interior:?}");
+
+        // Part 0 (top at 40 mm) is below the plane: its top face is lit, i.e. clearly brighter
+        // than a cut interior would be.
+        let top = pixel_at(&img, w, h, &cam, [8.0, 8.0, 40.0]);
+        let dark = srgb8(scene.items[0].color, 0.30);
+        assert!(top[2] as f32 > dark[2] + 40.0, "top face of part 0 is {top:?}");
+
+        // Without the clip plane the same pixel shows part 12's lit top face.
+        let full = render_offscreen(&scene, w, h, ViewPreset::Top, None, None).expect("unclipped");
+        let lit = pixel_at(&full, w, h, &cam, [82.0, 84.0, 77.0]);
+        assert!(far(lit, interior) > 40.0, "unclipped top of part 12 is {lit:?}");
+    }
 }

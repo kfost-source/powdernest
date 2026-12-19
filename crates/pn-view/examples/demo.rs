@@ -36,6 +36,21 @@ struct SelfTest {
     rect: egui::Rect,
     /// Last synthetic pointer position.
     pointer: egui::Pos2,
+    /// When the previous frame started, and the frame-to-frame intervals seen so far (ms).
+    last_frame: Option<std::time::Instant>,
+    intervals: Vec<f32>,
+    /// Time spent inside `Viewport::ui` per frame (ms): input handling, picking, uniform upload.
+    widget_ms: Vec<f32>,
+}
+
+fn summary(v: &[f32]) -> String {
+    if v.is_empty() {
+        return "no samples".to_owned();
+    }
+    let mut s = v.to_vec();
+    s.sort_by(f32::total_cmp);
+    let avg = s.iter().sum::<f32>() / s.len() as f32;
+    format!("avg {:.2} ms, median {:.2} ms, max {:.2} ms over {} frames", avg, s[s.len() / 2], s[s.len() - 1], s.len())
 }
 
 impl SelfTest {
@@ -143,6 +158,17 @@ impl eframe::App for Demo {
             let ctx = ui.ctx().clone();
             ctx.request_repaint();
             t.frame += 1;
+            let now = std::time::Instant::now();
+            if let Some(last) = t.last_frame.replace(now) {
+                // Skip the first frames (window creation, pipeline warm-up).
+                if t.frame > 8 {
+                    t.intervals.push(now.duration_since(last).as_secs_f32() * 1e3);
+                }
+            }
+            if t.frame == 120 {
+                eprintln!("selftest: frame interval while interacting: {}", summary(&t.intervals));
+                eprintln!("selftest: time inside Viewport::ui: {}", summary(&t.widget_ms));
+            }
             match t.frame {
                 6 => t.screenshot(&ctx, "win_1_initial.png"),
                 36 => t.screenshot(&ctx, "win_2_orbit.png"),
@@ -219,7 +245,11 @@ impl eframe::App for Demo {
             if let Some(t) = &mut self.selftest {
                 t.rect = ui.max_rect();
             }
+            let started = std::time::Instant::now();
             let r = self.view.ui(ui);
+            if let Some(t) = &mut self.selftest {
+                t.widget_ms.push(started.elapsed().as_secs_f32() * 1e3);
+            }
             if let Some(t) = &self.selftest {
                 if r.clicked.is_some() || r.hovered != self.hovered {
                     eprintln!("selftest: frame {}: clicked {:?}, hovered {:?}, changed {}", t.frame, r.clicked, r.hovered, r.changed);
@@ -283,7 +313,15 @@ fn main() -> eframe::Result {
                 hovered: None,
                 selftest: selftest_dir.map(|dir| {
                     let _ = std::fs::create_dir_all(&dir);
-                    SelfTest { dir, frame: 0, rect: egui::Rect::NOTHING, pointer: egui::Pos2::ZERO }
+                    SelfTest {
+                        dir,
+                        frame: 0,
+                        rect: egui::Rect::NOTHING,
+                        pointer: egui::Pos2::ZERO,
+                        last_frame: None,
+                        intervals: Vec::new(),
+                        widget_ms: Vec::new(),
+                    }
                 }),
             }))
         }),
