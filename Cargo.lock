@@ -251,6 +251,7 @@ name = "pn-engine"
 version = "0.1.0"
 dependencies = [
  "pn-model",
+ "pn-sys",
  "pn-verify",
  "rayon",
  "rustfft",

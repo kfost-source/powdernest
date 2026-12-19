@@ -1,0 +1,11 @@
+[package]
+name = "pn-io"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "PowderNest mesh import (STL, OBJ, 3MF), repair to the integer lattice, and export (binary STL, 3MF)"
+
+[dependencies]
+pn-model = { path = "../pn-model" }
+sha2.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }

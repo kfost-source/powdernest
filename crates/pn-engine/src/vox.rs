@@ -180,7 +180,7 @@ impl Solid {
                         let mut a = i_min;
                         let mut b = i_max;
                         // slope·i + rest > 0
-                        let mut cut = |slope: i128, rest: i128, a: &mut i128, b: &mut i128| -> bool {
+                        let cut = |slope: i128, rest: i128, a: &mut i128, b: &mut i128| -> bool {
                             if slope == 0 {
                                 rest > 0
                             } else if slope > 0 {

@@ -154,6 +154,11 @@ pub struct VerifyReport {
     /// One removal order that was found: each part leaves in a straight line.
     pub removal_order: Vec<RemovalStep>,
     pub violations: Vec<Violation>,
+    /// The (part, copy) instances named in the violations: for a spacing
+    /// violation the second part of the pair, for containment and
+    /// removability the parts themselves.
+    #[serde(default)]
+    pub offenders: Vec<(u32, u32)>,
     pub seconds: VerifySeconds,
 }
 
@@ -205,6 +210,7 @@ pub fn verify(job: &Job, params: &Params, layout: &Layout, opts: &VerifyOptions)
         gaps_measured: false,
         removal_order: Vec::new(),
         violations: Vec::new(),
+        offenders: Vec::new(),
         seconds: VerifySeconds::default(),
     };
     let fail = |rep: &mut VerifyReport, check: &str, message: String| {
@@ -286,6 +292,9 @@ pub fn verify(job: &Job, params: &Params, layout: &Layout, opts: &VerifyOptions)
             let (lo, hi) = (i.lo()[k], i.hi()[k]);
             if lo < margin || hi > grid.dims[k] as i64 - margin {
                 rep.containment_ok = false;
+                if !rep.offenders.contains(&(i.part, i.copy)) {
+                    rep.offenders.push((i.part, i.copy));
+                }
                 fail(
                     &mut rep,
                     "containment",
@@ -328,6 +337,9 @@ pub fn verify(job: &Job, params: &Params, layout: &Layout, opts: &VerifyOptions)
             }
         };
         rep.spacing_ok = false;
+        if !rep.offenders.contains(&(b.part, b.copy)) && !rep.offenders.contains(&(a.part, a.copy)) {
+            rep.offenders.push((b.part, b.copy));
+        }
         fail(&mut rep, "spacing", format!("{} and {} {}", label(job, a.part, a.copy), label(job, b.part, b.copy), what));
     }
     rep.seconds.spacing = t0.elapsed().as_secs_f64();
@@ -375,6 +387,9 @@ pub fn verify(job: &Job, params: &Params, layout: &Layout, opts: &VerifyOptions)
                 .map(|&(i, d)| RemovalStep { part: insts[i].part, copy: insts[i].copy, direction: removal::dir_name(d).to_string() })
                 .collect();
         } else if !cancelled() {
+            for &i in &stuck {
+                rep.offenders.push((insts[i].part, insts[i].copy));
+            }
             let names: Vec<String> = stuck.iter().take(12).map(|&i| label(job, insts[i].part, insts[i].copy)).collect();
             fail(
                 &mut rep,
