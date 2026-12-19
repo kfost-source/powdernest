@@ -180,3 +180,12 @@ mod tests {
         assert_eq!(a.content_hash(), cube(1000).content_hash());
     }
 }
+
+/// A mesh as read from a file or produced by the generator, before import:
+/// floating-point positions in the source's own units and a triangle list
+/// that may be a soup (duplicate vertices, holes, mixed winding).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RawMesh {
+    pub positions: Vec<[f64; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}

@@ -10,7 +10,7 @@ pub mod layout;
 pub mod params;
 pub mod rotation;
 
-pub use geom::Mesh;
+pub use geom::{Mesh, RawMesh};
 pub use job::{ImportReport, Job, PartEntry};
 pub use layout::{Layout, Placement, UnplacedPart, UnplacedReason};
 pub use params::{
