@@ -62,30 +62,86 @@ pub struct App {
     saved_sig: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Check,
+    Cross,
+    Warn,
+    Info,
+}
+
+/// Paint an icon into `rect`. Icons are drawn, not typed, so they never
+/// depend on which glyphs a font happens to have.
+fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
+    let p = |x: f32, y: f32| rect.min + egui::vec2(x * rect.width(), y * rect.height());
+    let s = egui::Stroke::new((rect.width() / 8.0).max(1.6), color);
+    match icon {
+        Icon::Check => {
+            painter.line_segment([p(0.16, 0.55), p(0.40, 0.80)], s);
+            painter.line_segment([p(0.40, 0.80), p(0.86, 0.22)], s);
+        }
+        Icon::Cross => {
+            painter.line_segment([p(0.22, 0.22), p(0.78, 0.78)], s);
+            painter.line_segment([p(0.78, 0.22), p(0.22, 0.78)], s);
+        }
+        Icon::Warn => {
+            let t = egui::Stroke::new(1.5, color);
+            painter.line_segment([p(0.5, 0.10), p(0.95, 0.88)], t);
+            painter.line_segment([p(0.95, 0.88), p(0.05, 0.88)], t);
+            painter.line_segment([p(0.05, 0.88), p(0.5, 0.10)], t);
+            painter.line_segment([p(0.5, 0.38), p(0.5, 0.62)], t);
+            painter.circle_filled(p(0.5, 0.74), 1.1, color);
+        }
+        Icon::Info => {
+            painter.circle_stroke(rect.center(), rect.width() * 0.44, egui::Stroke::new(1.5, color));
+            painter.circle_filled(p(0.5, 0.30), 1.2, color);
+            painter.line_segment([p(0.5, 0.44), p(0.5, 0.74)], egui::Stroke::new(1.6, color));
+        }
+    }
+}
+
+fn icon(ui: &mut egui::Ui, icon: Icon, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    paint_icon(ui.painter(), rect, icon, color);
+}
+
+/// An icon followed by text: status is never shown by colour alone.
+fn status(ui: &mut egui::Ui, which: Icon, color: Color32, text: RichText) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        icon(ui, which, color);
+        ui.add(egui::Label::new(text).wrap());
+    });
+}
+
 fn step_header(ui: &mut egui::Ui, n: u32, title: &str, done: bool, active: bool) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
         let fill = if active { ACCENT } else { RAISED };
         ui.painter().circle_filled(rect.center(), 11.0, fill);
-        let label = if done { "✓".to_string() } else { n.to_string() };
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), if active { Color32::from_rgb(0x08, 0x14, 0x28) } else { TEXT });
+        let ink = if active { Color32::from_rgb(0x08, 0x14, 0x28) } else { TEXT };
+        if done {
+            paint_icon(ui.painter(), rect.shrink(5.0), Icon::Check, if active { ink } else { OK });
+        } else {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, n.to_string(), egui::FontId::proportional(13.0), ink);
+        }
         ui.label(RichText::new(title).size(15.5).strong().color(if active { TEXT } else { TEXT_DIM }));
     });
     ui.add_space(2.0);
 }
 
 fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool, primary: bool, width: f32) -> egui::Response {
-    let mut b = egui::Button::new(RichText::new(text).size(15.0).color(if primary && enabled { Color32::from_rgb(0x06, 0x12, 0x26) } else { TEXT }).strong()).min_size(egui::vec2(width, 34.0));
+    let mut b = egui::Button::new(RichText::new(text).size(15.0).color(if primary && enabled { Color32::from_rgb(0x06, 0x12, 0x26) } else { TEXT }).strong());
     if primary && enabled {
         b = b.fill(ACCENT);
     }
-    ui.add_enabled(enabled, b)
+    ui.add_enabled_ui(enabled, |ui| ui.add_sized([width, 34.0], b)).inner
 }
 
 fn field_errors(ui: &mut egui::Ui, errors: &[FieldError], field: &str) {
     for e in errors.iter().filter(|e| e.field == field) {
-        ui.label(RichText::new(format!("⚠ {}", e.message)).color(BAD).size(12.5));
+        status(ui, Icon::Warn, BAD, RichText::new(&e.message).color(BAD).size(12.5));
     }
 }
 
@@ -93,9 +149,19 @@ fn dim(text: impl Into<String>) -> RichText {
     RichText::new(text).color(TEXT_DIM).size(12.5)
 }
 
+fn kv_status(ui: &mut egui::Ui, k: &str, ok: bool, good: &str, bad: &str) {
+    ui.label(RichText::new(k).color(TEXT_DIM));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        icon(ui, if ok { Icon::Check } else { Icon::Cross }, if ok { OK } else { BAD });
+        ui.label(if ok { good } else { bad });
+    });
+    ui.end_row();
+}
+
 fn kv(ui: &mut egui::Ui, k: &str, v: impl Into<String>) {
     ui.label(RichText::new(k).color(TEXT_DIM));
-    ui.label(v.into());
+    ui.add(egui::Label::new(v.into()).truncate());
     ui.end_row();
 }
 
@@ -333,33 +399,42 @@ impl App {
             let mut remove: Option<usize> = None;
             let vnm = self.params.grid().voxel_nm.max(1);
             let _ = vnm;
-            egui::ScrollArea::vertical().id_salt("parts").max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
-                egui::Grid::new("parts_grid").num_columns(4).spacing([6.0, 4.0]).striped(true).show(ui, |ui| {
+            let row_w = width - 14.0;
+            let name_w = (row_w - 62.0 - 58.0 - 22.0 - 24.0).max(80.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(egui::vec2(name_w, 16.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(name_w);
                     ui.label(dim("Part"));
+                });
+                ui.allocate_ui_with_layout(egui::vec2(62.0, 16.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(54.0);
                     ui.label(dim("Copies"));
-                    ui.label(dim("Priority"));
-                    ui.label("");
-                    ui.end_row();
-                    for (i, p) in self.job.parts.iter_mut().enumerate() {
-                        let e = p.mesh.extent();
-                        let size = format!("{:.1} × {:.1} × {:.1} mm", e[0] as f64 / 1e6, e[1] as f64 / 1e6, e[2] as f64 / 1e6);
-                        let mut name = p.name.clone();
-                        if name.chars().count() > 24 {
-                            name = format!("{}…", name.chars().take(23).collect::<String>());
-                        }
-                        let tip = match p.report.summary() {
-                            Some(s) => format!("{}\n{}\nRepaired on import: {}", p.name, size, s),
-                            None => format!("{}\n{}", p.name, size),
-                        };
-                        ui.add(egui::Label::new(name).truncate()).on_hover_text(tip);
-                        ui.add_enabled(!busy, egui::DragValue::new(&mut p.quantity).range(1..=9999).speed(0.1));
-                        ui.add_enabled(!busy, egui::DragValue::new(&mut p.priority).range(-99..=99).speed(0.05));
-                        if ui.add_enabled(!busy, egui::Button::new("✕").frame(false)).on_hover_text("Remove this part").clicked() {
+                });
+                ui.label(dim("Priority"));
+            });
+            egui::ScrollArea::vertical().id_salt("parts").max_height(236.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (i, p) in self.job.parts.iter_mut().enumerate() {
+                    let e = p.mesh.extent();
+                    let size = format!("{:.1} × {:.1} × {:.1} mm", e[0] as f64 / 1e6, e[1] as f64 / 1e6, e[2] as f64 / 1e6);
+                    let tip = match p.report.summary() {
+                        Some(s) => format!("{}\n{}\nRepaired on import: {}", p.name, size, s),
+                        None => format!("{}\n{}", p.name, size),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(name_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_width(name_w);
+                            ui.set_max_width(name_w);
+                            ui.add(egui::Label::new(p.name.as_str()).truncate()).on_hover_text(tip);
+                        });
+                        ui.add_enabled_ui(!busy, |ui| ui.add_sized([54.0, 24.0], egui::DragValue::new(&mut p.quantity).range(1..=9999).speed(0.1))).inner.on_hover_text("Number of copies to nest");
+                        ui.add_enabled_ui(!busy, |ui| ui.add_sized([50.0, 24.0], egui::DragValue::new(&mut p.priority).range(-99..=99).speed(0.05))).inner.on_hover_text("Higher priority parts are placed first when not everything fits");
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), if busy { egui::Sense::hover() } else { egui::Sense::click() });
+                        paint_icon(ui.painter(), rect.shrink(5.0), Icon::Cross, if resp.hovered() { TEXT } else { TEXT_DIM });
+                        if resp.on_hover_text("Remove this part").clicked() {
                             remove = Some(i);
                         }
-                        ui.end_row();
-                    }
-                });
+                    });
+                }
             });
             if let Some(i) = remove {
                 self.job.parts.remove(i);
@@ -385,6 +460,9 @@ impl App {
             ui.add_enabled(!self.busy_nest, egui::DragValue::new(&mut self.params.voxel_size_um).range(1..=1000).speed(0.2).suffix(" µm"))
                 .on_hover_text(format!("{} to {} µm for this printer", vr.min, vr.max));
             ui.end_row();
+        });
+        field_errors(ui, &errors, "voxel_size_um");
+        egui::Grid::new("settings2").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Build volume");
             ui.horizontal(|ui| {
                 for (a, name) in ["X", "Y", "Z"].iter().enumerate() {
@@ -395,7 +473,6 @@ impl App {
             });
             ui.end_row();
         });
-        field_errors(ui, &errors, "voxel_size_um");
         field_errors(ui, &errors, "build_volume_mm");
         if errors.iter().all(|e| e.field != "voxel_size_um" && e.field != "build_volume_mm") {
             let rem: Vec<String> = (0..3).filter(|a| grid.remainder_nm[*a] > 0).map(|a| format!("{:.3} mm on {}", grid.remainder_nm[a] as f64 / 1e6, ["X", "Y", "Z"][a])).collect();
@@ -419,11 +496,13 @@ impl App {
         field_errors(ui, &errors, "gap_diagonal_voxels");
 
         let adv = egui::CollapsingHeader::new(RichText::new("Advanced").color(TEXT_DIM)).id_salt("advanced").open(self.walk.as_ref().map(|_| self.advanced_open)).show(ui, |ui| {
-            egui::Grid::new("adv").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("adv").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 let en = !self.busy_nest;
                 ui.label("Wall margin");
-                ui.add_enabled(en, egui::DragValue::new(&mut self.params.wall_margin_voxels).range(0..=100000).speed(0.2).suffix(" voxels"));
-                ui.label(dim(format!("= {:.3} mm", self.params.gap_mm(self.params.wall_margin_voxels))));
+                ui.horizontal(|ui| {
+                    ui.add_enabled(en, egui::DragValue::new(&mut self.params.wall_margin_voxels).range(0..=100000).speed(0.2).suffix(" voxels"));
+                    ui.label(dim(format!("= {:.3} mm", self.params.gap_mm(self.params.wall_margin_voxels))));
+                });
                 ui.end_row();
                 ui.label("Rotations");
                 egui::ComboBox::from_id_salt("rot")
@@ -437,11 +516,9 @@ impl App {
                         ui.selectable_value(&mut self.params.rotation_mode, RotationMode::Ortho24, "90° steps (24)");
                         ui.selectable_value(&mut self.params.rotation_mode, RotationMode::Fine45, "45° steps (slower)");
                     });
-                ui.label("");
                 ui.end_row();
                 ui.label("Concavities");
                 ui.add_enabled(en, egui::Checkbox::new(&mut self.params.nest_in_concavities, "Nest parts inside them"));
-                ui.label("");
                 ui.end_row();
                 ui.label("Packer");
                 egui::ComboBox::from_id_salt("packer")
@@ -450,54 +527,47 @@ impl App {
                         ui.selectable_value(&mut self.packer, PackerKind::TrueShape, "True shape");
                         ui.selectable_value(&mut self.packer, PackerKind::BoundingBox, "Bounding box (baseline)");
                     });
-                ui.label("");
                 ui.end_row();
                 ui.label("Objective");
                 ui.label("Minimum build height");
-                ui.label("");
                 ui.end_row();
                 ui.label("Time budget");
-                ui.add_enabled(en, egui::DragValue::new(&mut self.params.time_budget_s).range(1.0..=86400.0).speed(1.0).suffix(" s"));
-                ui.label(dim("stops sooner when converged"));
+                ui.add_enabled(en, egui::DragValue::new(&mut self.params.time_budget_s).range(1.0..=86400.0).speed(1.0).suffix(" s")).on_hover_text("An upper limit. The search stops sooner once it has converged.");
                 ui.end_row();
                 let sys = pn_engine::pipeline::system();
                 ui.label("Memory budget");
                 let mut auto = self.params.memory_budget_gb.is_none();
                 let default_gb = pn_sys::default_memory_budget_bytes(sys) as f64 / (1u64 << 30) as f64;
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(en, egui::Checkbox::new(&mut auto, "Auto")).changed() {
+                    if ui.add_enabled(en, egui::Checkbox::new(&mut auto, format!("Auto ({default_gb:.1} GB)"))).on_hover_text("Automatic is half of the installed memory").changed() {
                         self.params.memory_budget_gb = if auto { None } else { Some((default_gb * 10.0).round() / 10.0) };
                     }
                     if let Some(gb) = self.params.memory_budget_gb.as_mut() {
                         ui.add_enabled(en, egui::DragValue::new(gb).range(0.25..=1024.0).speed(0.05).suffix(" GB").max_decimals(1));
                     }
                 });
-                ui.label(dim(format!("auto = {default_gb:.1} GB (half of RAM)")));
                 ui.end_row();
                 ui.label("Threads");
                 let mut auto_t = self.params.threads.is_none();
                 let default_t = pn_sys::default_threads(sys) as u32;
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(en, egui::Checkbox::new(&mut auto_t, "Auto")).changed() {
+                    if ui.add_enabled(en, egui::Checkbox::new(&mut auto_t, format!("Auto ({default_t})"))).on_hover_text("Automatic is the number of performance cores").changed() {
                         self.params.threads = if auto_t { None } else { Some(default_t) };
                     }
                     if let Some(t) = self.params.threads.as_mut() {
                         ui.add_enabled(en, egui::DragValue::new(t).range(1..=sys.cpu.logical.max(1) as u32).speed(0.05));
                     }
                 });
-                ui.label(dim(format!("auto = {default_t}")));
                 ui.end_row();
                 ui.label("Seed");
-                ui.add_enabled(en, egui::DragValue::new(&mut self.params.seed).speed(0.1));
-                ui.label(dim("same seed, same layout"));
+                ui.add_enabled(en, egui::DragValue::new(&mut self.params.seed).speed(0.1)).on_hover_text("The same parts, settings and seed give the same layout");
                 ui.end_row();
                 ui.label("File units");
                 egui::ComboBox::from_id_salt("units").selected_text(self.units.as_str()).show_ui(ui, |ui| {
                     for u in [pn_io::Unit::Mm, pn_io::Unit::Cm, pn_io::Unit::M, pn_io::Unit::Inch, pn_io::Unit::Um] {
                         ui.selectable_value(&mut self.units, u, u.as_str());
                     }
-                });
-                ui.label(dim("for STL and OBJ"));
+                }).response.on_hover_text("Units of STL and OBJ files, which do not say");
                 ui.end_row();
             });
             for f in ["wall_margin_voxels", "time_budget_s", "memory_budget_gb", "threads"] {
@@ -533,9 +603,9 @@ impl App {
             if !has_parts {
                 ui.label(dim("Add parts first."));
             } else if !errors.is_empty() {
-                ui.label(RichText::new("⚠ Fix the settings marked above before nesting.").color(BAD).size(12.5));
+                status(ui, Icon::Warn, BAD, RichText::new("Fix the settings marked above before nesting.").color(BAD).size(12.5));
             } else if stale {
-                ui.label(RichText::new("⚠ Parts or settings changed since this layout was nested. Nest again to update it.").color(WARN).size(12.5));
+                status(ui, Icon::Warn, WARN, RichText::new("Parts or settings changed since this layout was nested. Nest again to update it.").color(WARN).size(12.5));
             }
         }
 
@@ -544,12 +614,10 @@ impl App {
         step_header(ui, 4, "Review and export", self.exported.is_some(), review_active);
         if let (Some(out), true) = (&self.outcome, have_result) {
             ui.horizontal(|ui| {
-                if pass {
-                    ui.label(RichText::new("✓ Verifier PASS").color(OK).strong());
-                } else {
-                    ui.label(RichText::new("✕ Verifier FAIL").color(BAD).strong());
-                }
-                ui.label(dim(format!("{} of {} placed", out.metrics.parts_placed, out.metrics.parts_requested)));
+                ui.spacing_mut().item_spacing.x = 5.0;
+                icon(ui, if pass { Icon::Check } else { Icon::Cross }, if pass { OK } else { BAD });
+                ui.label(RichText::new(if pass { "Verifier PASS" } else { "Verifier FAIL" }).color(if pass { OK } else { BAD }).strong());
+                ui.label(dim(format!("  {} of {} placed", out.metrics.parts_placed, out.metrics.parts_requested)));
             });
             let mut approved = self.approved;
             ui.add_enabled(pass && !self.busy_nest, egui::Checkbox::new(&mut approved, "I have reviewed the preview and approve this build"));
@@ -565,7 +633,7 @@ impl App {
                 }
             }
             if let Some(path) = &self.exported {
-                ui.label(RichText::new("✓ Exported").color(OK));
+                status(ui, Icon::Check, OK, RichText::new("Exported").color(OK));
                 ui.add(egui::Label::new(dim(path.clone())).wrap());
             }
         } else {
@@ -609,31 +677,30 @@ impl App {
                 kv(ui, "Packer", if out.packer == PackerKind::TrueShape { "True shape" } else { "Bounding box (baseline)" });
             });
             if stale {
-                ui.label(RichText::new("⚠ Out of date").color(WARN));
+                status(ui, Icon::Warn, WARN, RichText::new("Out of date: nest again").color(WARN));
             }
             // 2: verifier and gaps
             let ui = &mut cols[1];
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Verifier").strong());
-                if out.verify.pass {
-                    ui.label(RichText::new("✓ PASS").color(OK).strong());
-                } else {
-                    ui.label(RichText::new("✕ FAIL").color(BAD).strong());
-                }
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let ok = out.verify.pass;
+                icon(ui, if ok { Icon::Check } else { Icon::Cross }, if ok { OK } else { BAD });
+                ui.label(RichText::new(if ok { "PASS" } else { "FAIL" }).color(if ok { OK } else { BAD }).strong());
             });
             let gap = |v: Option<u32>, req: u32| match v {
-                Some(g) => format!("{} voxels ({:.3} mm), {} requested", g, out.params.gap_mm(g), req),
-                None => format!("over {} voxels, {} requested", req + m.gap_search_extra, req),
+                Some(g) => format!("{} voxels ({:.3} mm); {} requested", g, out.params.gap_mm(g), req),
+                None => format!("over {} voxels; {} requested", req + m.gap_search_extra, req),
             };
             egui::Grid::new("r2").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
-                kv(ui, "Containment", if out.verify.containment_ok { "✓ inside the volume" } else { "✕ outside" });
-                kv(ui, "Spacing", if out.verify.spacing_ok { "✓ at print resolution" } else { "✕ violated" });
-                kv(ui, "Removability", if out.verify.removability_ok { "✓ every part comes out" } else { "✕ not certified" });
-                kv(ui, "Smallest linear gap", gap(m.min_gap_linear, m.gap_linear_requested));
-                kv(ui, "Smallest diagonal gap", gap(m.min_gap_diagonal, m.gap_diagonal_requested));
+                kv_status(ui, "Containment", out.verify.containment_ok, "inside the volume", "outside the volume");
+                kv_status(ui, "Spacing", out.verify.spacing_ok, "kept at print resolution", "violated");
+                kv_status(ui, "Removability", out.verify.removability_ok, "every part comes out", "not certified");
+                kv(ui, "Linear gap", gap(m.min_gap_linear, m.gap_linear_requested));
+                kv(ui, "Diagonal gap", gap(m.min_gap_diagonal, m.gap_diagonal_requested));
             });
             for v in out.verify.violations.iter().take(2) {
-                ui.label(RichText::new(format!("✕ {}", v.message)).color(BAD).size(12.5));
+                status(ui, Icon::Cross, BAD, RichText::new(&v.message).color(BAD).size(12.5));
             }
             // 3: run
             let ui = &mut cols[2];
@@ -650,7 +717,14 @@ impl App {
                     None => "not measured".to_string(),
                 };
                 kv(ui, "Energy", energy);
-                kv(ui, "Search", format!("{} rounds, {}", m.search_rounds, out.stop_reason.describe()));
+                let why = match out.stop_reason {
+                    pn_engine::StopReason::SinglePass => "single pass",
+                    pn_engine::StopReason::Converged => "stopped early: converged",
+                    pn_engine::StopReason::RoundLimit => "round limit reached",
+                    pn_engine::StopReason::TimeBudget => "time budget reached",
+                    pn_engine::StopReason::Cancelled => "cancelled",
+                };
+                kv(ui, "Search", format!("{} rounds, {}", m.search_rounds, why));
             });
             // 4: selection, unplaced parts, parameters
             let ui = &mut cols[3];
@@ -670,7 +744,7 @@ impl App {
                             }
                         }
                         if r[row][best].abs() > 0.999 {
-                            format!("{}{}", if r[row][best] < 0.0 { "−" } else { "+" }, names[best])
+                            format!("{}{}", if r[row][best] < 0.0 { "-" } else { "+" }, names[best])
                         } else {
                             "tilted".to_string()
                         }
@@ -712,11 +786,11 @@ impl App {
         ui.vertical_centered(|ui| {
             ui.label(dim("View"));
             for (name, preset) in [("Iso", ViewPreset::Iso), ("Top", ViewPreset::Top), ("Front", ViewPreset::Front), ("Right", ViewPreset::Right)] {
-                if ui.add(egui::Button::new(name).min_size(egui::vec2(48.0, 24.0))).clicked() {
+                if ui.add(egui::Button::new(name).wrap_mode(egui::TextWrapMode::Extend).min_size(egui::vec2(58.0, 26.0))).clicked() {
                     view.view_preset(preset);
                 }
             }
-            if ui.add(egui::Button::new("Reset").min_size(egui::vec2(48.0, 24.0))).on_hover_text("Frame the build volume").clicked() {
+            if ui.add(egui::Button::new("Reset").wrap_mode(egui::TextWrapMode::Extend).min_size(egui::vec2(58.0, 26.0))).on_hover_text("Frame the build volume").clicked() {
                 view.reset_camera();
             }
             ui.add_space(10.0);
@@ -724,7 +798,7 @@ impl App {
             ui.label(dim("Z cut"));
             let top = self.outcome.as_ref().map(|o| o.metrics.build_height_mm as f32).unwrap_or(self.params.build_volume_mm[2] as f32).max(0.1);
             let have = self.outcome.is_some();
-            let mut changed = ui.add_enabled(have, egui::Checkbox::new(&mut self.clip_on, "")).on_hover_text("Hide everything above the cut height to see inside the build").changed();
+            let mut changed = ui.add_enabled(have, egui::Checkbox::new(&mut self.clip_on, "On")).on_hover_text("Hide everything above the cut height to see inside the build").changed();
             let h = (ui.available_height() - 40.0).max(80.0);
             ui.spacing_mut().slider_width = h;
             changed |= ui.add_enabled(have && self.clip_on, egui::Slider::new(&mut self.clip_z, 0.0..=top).vertical().show_value(false)).changed();
@@ -780,7 +854,7 @@ impl App {
                     });
                     ui.end_row();
                     ui.label("Seed");
-                    ui.label(dim(format!("{} (from Settings ▸ Advanced)", self.params.seed)));
+                    ui.label(dim(format!("{} (set under Settings, Advanced)", self.params.seed)));
                     ui.end_row();
                 });
                 ui.add_space(8.0);
@@ -800,20 +874,20 @@ impl App {
         if self.selftest_open {
             if let Some(rep) = self.selftest.clone() {
                 let mut open = true;
-                egui::Window::new("Self-test").collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                egui::Window::new("Self-test").collapsible(false).resizable(false).min_width(620.0).open(&mut open).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     if rep.pass {
-                        ui.label(RichText::new(format!("✓ PASSED in {:.1} s", rep.seconds)).color(OK).strong().size(16.0));
+                        status(ui, Icon::Check, OK, RichText::new(format!("PASSED in {:.1} s", rep.seconds)).color(OK).strong().size(16.0));
                     } else {
-                        ui.label(RichText::new(format!("✕ FAILED in {:.1} s", rep.seconds)).color(BAD).strong().size(16.0));
+                        status(ui, Icon::Cross, BAD, RichText::new(format!("FAILED in {:.1} s", rep.seconds)).color(BAD).strong().size(16.0));
                     }
                     ui.add_space(4.0);
                     egui::Grid::new("st").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
                         for c in &rep.checks {
-                            if c.pass {
-                                ui.label(RichText::new("✓ pass").color(OK));
-                            } else {
-                                ui.label(RichText::new("✕ fail").color(BAD));
-                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                icon(ui, if c.pass { Icon::Check } else { Icon::Cross }, if c.pass { OK } else { BAD });
+                                ui.label(RichText::new(if c.pass { "pass" } else { "fail" }).color(if c.pass { OK } else { BAD }));
+                            });
                             ui.label(&c.name);
                             ui.label(dim(format!("{:.2} s", c.seconds)));
                             ui.add(egui::Label::new(dim(c.detail.clone())).wrap());
@@ -841,10 +915,12 @@ impl eframe::App for App {
                 self.side_panel(ui);
             });
         });
-        egui::Panel::bottom("results").resizable(false).exact_size(168.0).show(ui, |ui| {
-            self.results_panel(ui);
+        egui::Panel::bottom("results").resizable(false).exact_size(206.0).show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                self.results_panel(ui);
+            });
         });
-        egui::Panel::right("strip").resizable(false).exact_size(66.0).show(ui, |ui| {
+        egui::Panel::right("strip").resizable(false).exact_size(78.0).show(ui, |ui| {
             self.view_strip(ui);
         });
         if !self.notices.is_empty() {
@@ -852,12 +928,12 @@ impl eframe::App for App {
                 let mut dismiss: Option<usize> = None;
                 for (i, (level, text)) in self.notices.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        let (icon, color) = match level {
-                            Level::Info => ("ℹ", TEXT_DIM),
-                            Level::Warn => ("⚠", WARN),
-                            Level::Error => ("✕", BAD),
+                        let (which, color) = match level {
+                            Level::Info => (Icon::Info, TEXT_DIM),
+                            Level::Warn => (Icon::Warn, WARN),
+                            Level::Error => (Icon::Cross, BAD),
                         };
-                        ui.label(RichText::new(icon).color(color));
+                        icon(ui, which, color);
                         ui.add(egui::Label::new(RichText::new(text).color(if *level == Level::Info { TEXT_DIM } else { TEXT })).wrap());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(egui::Button::new("Dismiss").frame(false)).clicked() {

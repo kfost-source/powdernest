@@ -2,3 +2,6 @@
 *.log
 /dist
 /bench-out
+
+/dist
+/bench-out

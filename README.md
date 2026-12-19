@@ -1,0 +1,107 @@
+# PowderNest
+
+A 3D nesting engine for powder-bed additive manufacturing. It takes a set of 3D models, decides where each one sits in the build volume, checks the result independently at print-voxel resolution, shows it in an interactive 3D preview, and exports the approved job as a JSON manifest and a 3MF file.
+
+Parts float in the powder: there are no supports, no plate anchoring and no overhang rules. Slicing, toolpaths, thermal simulation and machine communication are out of scope.
+
+## For users
+
+### Install
+
+Run `PowderNest-Setup-<version>.exe`. It installs for the current user only, needs no administrator rights and no network, and adds a Start menu entry. Windows will warn that the publisher is unknown because the installer is not code-signed; choose **More info**, then **Run anyway**.
+
+The installer puts two programs in `%LOCALAPPDATA%\Programs\PowderNest`:
+
+- `PowderNest.exe`, the desktop application
+- `pnest.exe`, the command-line tool (optionally added to your PATH)
+
+Settings and logs are kept in `%LOCALAPPDATA%\PowderNest`, never in the install folder. Uninstall from **Settings ▸ Apps**; the uninstaller asks whether to remove them.
+
+### From launch to an exported job
+
+1. **Parts.** Click **Random parts…**, keep the defaults and click **Generate**. (Or click **Add files…** and pick STL, 3MF or OBJ files. STL and OBJ carry no units; the unit is set under Settings ▸ Advanced and defaults to millimetres.)
+2. **Settings.** Voxel size, build volume and the two gaps are shown; each gap also shows its size in millimetres. Everything else is under **Advanced** with sensible defaults. A setting that cannot be used shows a message under the field saying how to fix it.
+3. **Nest.** Click **Nest**. Progress and the best layout so far are shown; **Cancel** stops and keeps the best layout found. The search stops by itself once it has converged.
+4. **Review.** Orbit with the left mouse button, pan with the right, zoom with the wheel, click a part for its details. Turn on **Z cut** and drag the slider to look inside the build. The results panel shows the metrics, the verifier result and any unplaced parts.
+5. **Approve and export.** Tick the approval box, click **Export…** and choose a folder. Export is only possible for a layout that passed the verifier and that you approved. You get `powdernest-job.manifest.json` and `powdernest-job.3mf`.
+
+### Self-test
+
+Click **Run self-test** at the bottom of the side panel, or run `pnest selftest`. It generates a small seeded job, nests it, verifies it, exports it and compares the result with the expected one, in a few seconds.
+
+### Command line
+
+```
+pnest nest part1.stl part2.3mf --qty 4 --voxel 50 --build 300,300,300 --out job
+pnest nest --random mixed --count 200 --out job      nest a random job
+pnest verify job\job.manifest.json                   re-import the parts and verify the layout
+pnest replay job\job.manifest.json                   nest again from the manifest and compare
+pnest generate --preset adversarial --count 40 --out parts
+pnest bench --set scenarios --repeat 3 --out bench    benchmark suite
+pnest selftest
+pnest info                                           detected hardware and defaults
+pnest help
+```
+
+### What the result guarantees
+
+A layout is only reported once the independent verifier has passed it:
+
+- **Containment:** every part is inside the build volume and the wall margin.
+- **Spacing:** every pair of parts satisfies the spacing rule at print-voxel resolution.
+- **Removability:** the parts can be taken out one at a time, each in a straight line along an axis. This is conservative: an arrangement that only comes apart by rotating a part is rejected.
+- **Determinism:** the same parts, settings and seed give the same layout on the same machine when the run ends by convergence. A run cut off by the time budget or by Cancel is reproducible from its manifest.
+
+## For developers
+
+### Layout of the repository
+
+| Path | What it is |
+|---|---|
+| `crates/pn-model` | Data model: integer (1 nm) meshes, rotations, parameters, printer profile, layouts |
+| `crates/pn-io` | STL, OBJ and 3MF import with repair and rejection reasons; 3MF and STL export |
+| `crates/pn-gen` | Seeded random part generator (18 shape kinds, four presets) |
+| `crates/pn-verify` | The independent verifier. Shares only the data model with the rest |
+| `crates/pn-engine` | The headless engine: voxelizer, packer, refinement, baseline, metrics, export, self-test |
+| `crates/pn-sys` | Hardware detection, process statistics, energy measurement |
+| `crates/pn-view` | The 3D preview widget (egui + wgpu) |
+| `crates/pn-cli` | `pnest` |
+| `crates/pn-app` | `PowderNest.exe` |
+| `profiles/default.json` | The default printer profile (voxel range, build volume) |
+| `installer/powdernest.iss` | Inno Setup script |
+| `docs/` | Design note, decisions log, improvement log, benchmark reports |
+
+The engine is a library (`pn_engine::nest`) with no dependency on the interface and no knowledge of any machine. A different printer is a different profile file.
+
+### From clone to a built installer
+
+Prerequisites, all per-user with no administrator rights:
+
+```powershell
+# Rust with the GNU toolchain (https://rustup.rs)
+rustup-init.exe -y --default-host x86_64-pc-windows-gnu
+# MinGW binutils, needed by the Rust GNU target
+winget install BrechtSanders.WinLibs.POSIX.MSVCRT --scope user
+# Inno Setup 6
+winget install JRSoftware.InnoSetup --scope user
+```
+
+Then one command:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+It runs the test suite, builds both programs in release mode and writes `dist\PowderNest-Setup-<version>.exe`, printing its size and SHA-256. The version comes from `Cargo.toml` and is stamped into the installer, both programs and every exported manifest. Dependencies are pinned by `Cargo.lock`. The first build downloads the crates; after that it works offline.
+
+### Tests
+
+```powershell
+cargo test --release --workspace
+```
+
+The suite covers known-answer spacing and removability cases, brute-force cross-checks of the verifier, bit-for-bit agreement between the packer's and the verifier's voxelizers, randomized end-to-end runs across voxel sizes, volumes and gaps, determinism, import of deliberately broken meshes, and the built-in self-test.
+
+### Reading order
+
+Start with `docs/design-note.md`, then `docs/decisions.md`. `docs/improvement-log.md` records every measured change, including the ones that were reverted.
