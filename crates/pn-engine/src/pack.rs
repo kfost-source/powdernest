@@ -1,17 +1,896 @@
-//! The true-shape packer (placeholder until milestone 3: it currently
-//! delegates to the bounding-box baseline so the pipeline works end to end).
+//! The true-shape packer.
+//!
+//! Search runs on the packing grid: cubic cells of `k` print voxels. Each
+//! part orientation is a conservative cell mask (every cell its solid
+//! touches). A placement is found with two FFT correlations (after Cui et
+//! al., SIGGRAPH 2023, §3.1): the mask against the keep-out grid gives every
+//! collision-free position at once, and the mask against a distance field
+//! scores how snugly each position fits; a cubic height term keeps the build
+//! low. FFT output only proposes: the chosen position is confirmed with an
+//! exact integer overlap test.
+//!
+//! Removability is built in. A part is only placed where it can leave in a
+//! straight line along some axis past everything already placed, so the
+//! reverse of the placement order is always a valid disassembly order.
+//!
+//! After a first largest-first construction, a large-neighbourhood search
+//! repeatedly lifts out the parts that set the build height (plus anything
+//! unplaced) and re-inserts them in a perturbed order. A round is kept only
+//! if it improves the objective. The search stops when it stalls.
 
-use crate::pipeline::{Control, PackResult, StopReason};
+use crate::bits::Bits3;
+use crate::fft::{good_size, Fft3};
+use crate::pipeline::{Control, PackResult, Stage, StopReason};
 use crate::prep::Prepared;
-use pn_model::Params;
+use crate::rule::{CoarseElement, LinearDiagonalRule, SpacingRule};
+use pn_model::{Layout, Params, Placement, UnplacedPart, UnplacedReason};
+use rayon::prelude::*;
+use rustfft::num_complex::Complex32;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub fn estimate_grid_bytes(_params: &Params) -> u64 {
-    0
+/// The packing grid: cell `c` covers print voxels
+/// `origin + c·k .. origin + (c+1)·k` along each axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    pub k: i64,
+    pub cell_nm: i64,
+    /// First usable voxel (the wall margin).
+    pub origin: i64,
+    pub g: [usize; 3],
 }
 
-pub fn run(prep: &Prepared, _ctl: &Control) -> PackResult {
-    let t = Instant::now();
-    let layout = crate::baseline::pack(prep);
-    PackResult { layout, rounds: 1, stop_reason: StopReason::SinglePass, pack_seconds: t.elapsed().as_secs_f64(), refine_seconds: 0.0 }
+pub fn choose_geometry(params: &Params) -> Geometry {
+    let grid = params.grid();
+    let m = params.wall_margin_voxels as i64;
+    let u = [grid.dims[0] as i64 - 2 * m, grid.dims[1] as i64 - 2 * m, grid.dims[2] as i64 - 2 * m];
+    let target = params.tuning.packing_cells_target.max(1000) as f64;
+    let total = u[0] as f64 * u[1] as f64 * u[2] as f64;
+    let mut k = ((total / target).cbrt().ceil() as i64).max(1);
+    k = k.min(u[0].min(u[1]).min(u[2]).max(1));
+    while k > 1 && ((u[0] / (k - 1)) as f64 * (u[1] / (k - 1)) as f64 * (u[2] / (k - 1)) as f64) <= target {
+        k -= 1;
+    }
+    Geometry { k, cell_nm: k * grid.voxel_nm, origin: m, g: [(u[0] / k).max(1) as usize, (u[1] / k).max(1) as usize, (u[2] / k).max(1) as usize] }
+}
+
+/// Memory the packing grids and FFT buffers need, in bytes.
+pub fn estimate_grid_bytes(params: &Params) -> u64 {
+    let geo = choose_geometry(params);
+    let n = (good_size(geo.g[0]) * good_size(geo.g[1]) * good_size(geo.g[2])) as u64;
+    let threads = params.threads.unwrap_or(8) as u64;
+    // state (keep-out u16, occupancy, two snapshots), grid spectra and
+    // fields (4 × 4n), per-thread correlation buffers (16n), mask spectra cache
+    n * (3 * 3 + 16) + threads * n * 16 + MASK_CACHE_BYTES as u64
+}
+
+const MASK_CACHE_BYTES: usize = 384 << 20;
+
+/// One orientation of one part on the packing grid.
+pub struct CPart {
+    pub rot: u16,
+    pub dims: [usize; 3],
+    pub mask: Arc<Bits3>,
+    pub ncells: u32,
+    /// The mask dilated by the keep-out element, on a grid padded by `r`
+    /// cells on every side.
+    pub dil: Bits3,
+    pub r: usize,
+    /// Per axis: for every line of cells along that axis that the mask
+    /// touches, (first perpendicular coordinate, second, lowest cell,
+    /// highest cell). Perpendicular coordinates are (y,z), (x,z), (x,y).
+    pub lines: [Vec<[u16; 4]>; 3],
+    pub digest: u64,
+}
+
+fn dilate(mask: &Bits3, elem: &CoarseElement) -> (Bits3, usize) {
+    let r = elem.reach() as usize;
+    let pd = [mask.dims[0] + 2 * r, mask.dims[1] + 2 * r, mask.dims[2] + 2 * r];
+    let ri = r as isize;
+    let mut pad = Bits3::new(pd);
+    pad.or_from(mask, [ri, ri, ri]);
+    let unit = |a: usize, d: isize| {
+        let mut o = [0isize; 3];
+        o[a] = d;
+        o
+    };
+    match elem {
+        CoarseElement::CubeCross { cube, cross } => {
+            let mut out = pad.clone();
+            for a in 0..3 {
+                let tmp = out.clone();
+                for d in 1..=*cube as isize {
+                    out.or_from(&tmp, unit(a, d));
+                    out.or_from(&tmp, unit(a, -d));
+                }
+            }
+            for a in 0..3 {
+                for d in (*cube as isize + 1)..=*cross as isize {
+                    out.or_from(&pad, unit(a, d));
+                    out.or_from(&pad, unit(a, -d));
+                }
+            }
+            (out, r)
+        }
+        CoarseElement::Offsets(list) => {
+            let mut out = Bits3::new(pd);
+            for o in list {
+                out.or_from(&pad, [o[0] as isize, o[1] as isize, o[2] as isize]);
+            }
+            (out, r)
+        }
+    }
+}
+
+impl CPart {
+    fn new(rot: u16, mask: Arc<Bits3>, elem: &CoarseElement) -> CPart {
+        let dims = mask.dims;
+        let (dil, r) = dilate(&mask, elem);
+        let mut lines: [Vec<[u16; 4]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for axis in 0..3 {
+            let (u, w) = match axis {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
+            let mut lo = vec![u16::MAX; dims[u] * dims[w]];
+            let mut hi = vec![0u16; dims[u] * dims[w]];
+            mask.for_each(|x, y, z| {
+                let p = [x, y, z];
+                let i = p[w] * dims[u] + p[u];
+                lo[i] = lo[i].min(p[axis] as u16);
+                hi[i] = hi[i].max(p[axis] as u16);
+            });
+            for c2 in 0..dims[w] {
+                for c1 in 0..dims[u] {
+                    let i = c2 * dims[u] + c1;
+                    if lo[i] != u16::MAX {
+                        lines[axis].push([c1 as u16, c2 as u16, lo[i], hi[i]]);
+                    }
+                }
+            }
+        }
+        CPart { rot, dims, ncells: mask.count() as u32, digest: mask.digest(), mask, dil, r, lines }
+    }
+}
+
+#[derive(Clone)]
+struct Placed {
+    inst: u32,
+    cp: Arc<CPart>,
+    q: [u16; 3],
+}
+
+#[derive(Clone)]
+struct State {
+    g: [usize; 3],
+    /// Number of placed parts whose keep-out zone covers each cell.
+    keep: Vec<u16>,
+    occ: Vec<u8>,
+    /// Highest / lowest occupied cell on every line along each axis
+    /// (-1 / i16::MAX when the line is empty).
+    lmax: [Vec<i16>; 3],
+    lmin: [Vec<i16>; 3],
+    placed: Vec<Placed>,
+}
+
+impl State {
+    fn new(g: [usize; 3]) -> State {
+        let n = g[0] * g[1] * g[2];
+        let ln = [g[1] * g[2], g[0] * g[2], g[0] * g[1]];
+        State {
+            g,
+            keep: vec![0; n],
+            occ: vec![0; n],
+            lmax: [vec![-1; ln[0]], vec![-1; ln[1]], vec![-1; ln[2]]],
+            lmin: [vec![i16::MAX; ln[0]], vec![i16::MAX; ln[1]], vec![i16::MAX; ln[2]]],
+            placed: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn idx(&self, x: usize, y: usize, z: usize) -> usize {
+        (z * self.g[1] + y) * self.g[0] + x
+    }
+
+    /// Index of the line along `axis` through perpendicular coordinates
+    /// (c1, c2), and the stride between consecutive cells on it.
+    #[inline]
+    fn line(&self, axis: usize, c1: usize, c2: usize) -> usize {
+        match axis {
+            0 => c2 * self.g[1] + c1, // (y, z)
+            1 => c2 * self.g[0] + c1, // (x, z)
+            _ => c2 * self.g[0] + c1, // (x, y)
+        }
+    }
+
+    fn height(&self) -> usize {
+        self.placed.iter().map(|p| p.q[2] as usize + p.cp.dims[2]).max().unwrap_or(0)
+    }
+
+    fn keep_update(&mut self, cp: &CPart, q: [u16; 3], add: bool) {
+        let r = cp.r as isize;
+        let g = self.g;
+        let (qx, qy, qz) = (q[0] as isize - r, q[1] as isize - r, q[2] as isize - r);
+        let keep = &mut self.keep;
+        cp.dil.for_each(|x, y, z| {
+            let (gx, gy, gz) = (qx + x as isize, qy + y as isize, qz + z as isize);
+            if gx >= 0 && gy >= 0 && gz >= 0 && (gx as usize) < g[0] && (gy as usize) < g[1] && (gz as usize) < g[2] {
+                let i = (gz as usize * g[1] + gy as usize) * g[0] + gx as usize;
+                if add {
+                    keep[i] += 1;
+                } else {
+                    keep[i] -= 1;
+                }
+            }
+        });
+    }
+
+    fn place(&mut self, inst: u32, cp: &Arc<CPart>, q: [u16; 3]) {
+        self.keep_update(cp, q, true);
+        let g = self.g;
+        let occ = &mut self.occ;
+        cp.mask.for_each(|x, y, z| {
+            occ[((q[2] as usize + z) * g[1] + q[1] as usize + y) * g[0] + q[0] as usize + x] = 1;
+        });
+        for axis in 0..3 {
+            let (u, w) = match axis {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
+            for l in &cp.lines[axis] {
+                let li = self.line(axis, q[u] as usize + l[0] as usize, q[w] as usize + l[1] as usize);
+                self.lmax[axis][li] = self.lmax[axis][li].max((q[axis] + l[3]) as i16);
+                self.lmin[axis][li] = self.lmin[axis][li].min((q[axis] + l[2]) as i16);
+            }
+        }
+        self.placed.push(Placed { inst, cp: cp.clone(), q });
+    }
+
+    /// Remove the placed part at position `pi` in the placement list.
+    fn remove(&mut self, pi: usize) -> Placed {
+        let p = self.placed.remove(pi);
+        self.keep_update(&p.cp, p.q, false);
+        let g = self.g;
+        let q = p.q;
+        {
+            let occ = &mut self.occ;
+            p.cp.mask.for_each(|x, y, z| {
+                occ[((q[2] as usize + z) * g[1] + q[1] as usize + y) * g[0] + q[0] as usize + x] = 0;
+            });
+        }
+        for axis in 0..3 {
+            let (u, w) = match axis {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
+            let stride = match axis {
+                0 => 1,
+                1 => g[0],
+                _ => g[0] * g[1],
+            };
+            for l in &p.cp.lines[axis] {
+                let (c1, c2) = (q[u] as usize + l[0] as usize, q[w] as usize + l[1] as usize);
+                let li = self.line(axis, c1, c2);
+                let mut pos = [0usize; 3];
+                pos[u] = c1;
+                pos[w] = c2;
+                let base = self.idx(pos[0], pos[1], pos[2]);
+                let (mut mx, mut mn) = (-1i16, i16::MAX);
+                for t in 0..g[axis] {
+                    if self.occ[base + t * stride] != 0 {
+                        mx = t as i16;
+                        if mn == i16::MAX {
+                            mn = t as i16;
+                        }
+                    }
+                }
+                self.lmax[axis][li] = mx;
+                self.lmin[axis][li] = mn;
+            }
+        }
+        p
+    }
+
+    /// Exact: the mask at `q` touches no keep-out cell.
+    fn free_exact(&self, cp: &CPart, q: [u16; 3]) -> bool {
+        let g = self.g;
+        if q[0] as usize + cp.dims[0] > g[0] || q[1] as usize + cp.dims[1] > g[1] || q[2] as usize + cp.dims[2] > g[2] {
+            return false;
+        }
+        let mut ok = true;
+        let keep = &self.keep;
+        cp.mask.for_each(|x, y, z| {
+            if keep[((q[2] as usize + z) * g[1] + q[1] as usize + y) * g[0] + q[0] as usize + x] != 0 {
+                ok = false;
+            }
+        });
+        ok
+    }
+
+    /// Can the part at `q` leave in a straight line along some axis without
+    /// crossing a cell of any placed part? Returns the direction index
+    /// (+Z, +X, -X, +Y, -Y, -Z) if so.
+    fn escape(&self, cp: &CPart, q: [u16; 3]) -> Option<u8> {
+        const DIRS: [(usize, bool); 6] = [(2, true), (0, true), (0, false), (1, true), (1, false), (2, false)];
+        'dir: for (di, &(axis, positive)) in DIRS.iter().enumerate() {
+            let (u, w) = match axis {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
+            for l in &cp.lines[axis] {
+                let li = self.line(axis, q[u] as usize + l[0] as usize, q[w] as usize + l[1] as usize);
+                if positive {
+                    // nothing occupied beyond the part's lowest cell on this line
+                    if self.lmax[axis][li] >= (q[axis] + l[2]) as i16 {
+                        continue 'dir;
+                    }
+                } else if self.lmin[axis][li] <= (q[axis] + l[3]) as i16 {
+                    continue 'dir;
+                }
+            }
+            return Some(di as u8);
+        }
+        None
+    }
+}
+
+struct Bufs {
+    a: Vec<f32>,
+    b: Vec<f32>,
+    work: Vec<Complex32>,
+    tmp: Vec<Complex32>,
+}
+
+type SpecCache = (usize, HashMap<(u64, [usize; 3]), Arc<Vec<Complex32>>>);
+
+struct Ctx {
+    geo: Geometry,
+    plans: Mutex<HashMap<[usize; 3], Arc<Fft3>>>,
+    mask_specs: Mutex<SpecCache>,
+    bufs: Mutex<Vec<Bufs>>,
+    /// Weight of the cubic height term, in units of mean distance cells.
+    p_height: f32,
+    /// Penalty per cell of build-height growth.
+    w_growth: f32,
+    dmax: u8,
+    keep_per_orientation: usize,
+}
+
+impl Ctx {
+    fn plan(&self, n: [usize; 3]) -> Arc<Fft3> {
+        let mut m = self.plans.lock().unwrap();
+        if m.len() > 12 {
+            m.clear();
+        }
+        m.entry(n).or_insert_with(|| Arc::new(Fft3::new(n))).clone()
+    }
+
+    fn take_bufs(&self) -> Bufs {
+        self.bufs.lock().unwrap().pop().unwrap_or(Bufs { a: Vec::new(), b: Vec::new(), work: Vec::new(), tmp: Vec::new() })
+    }
+
+    fn give_bufs(&self, b: Bufs) {
+        self.bufs.lock().unwrap().push(b);
+    }
+
+    fn mask_spec(&self, cp: &CPart, fft: &Fft3, bufs: &mut Bufs) -> Arc<Vec<Complex32>> {
+        let key = (cp.digest, fft.n);
+        if let Some(s) = self.mask_specs.lock().unwrap().1.get(&key) {
+            return s.clone();
+        }
+        let n = fft.n;
+        bufs.a.clear();
+        bufs.a.resize(fft.real_len(), 0.0);
+        let a = &mut bufs.a;
+        cp.mask.for_each(|x, y, z| a[(z * n[1] + y) * n[0] + x] = 1.0);
+        let mut spec = vec![Complex32::default(); fft.spec_len()];
+        fft.forward(&bufs.a, &mut spec, &mut bufs.tmp);
+        let spec = Arc::new(spec);
+        let bytes = spec.len() * 8;
+        let mut c = self.mask_specs.lock().unwrap();
+        if c.0 + bytes > MASK_CACHE_BYTES {
+            c.1.clear();
+            c.0 = 0;
+        }
+        if c.1.insert(key, spec.clone()).is_none() {
+            c.0 += bytes;
+        }
+        spec
+    }
+}
+
+fn hash01(mut x: u64) -> f32 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x >> 40) as f32 / (1u64 << 24) as f32
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// L1 distance to the nearest occupied cell, wall or floor, capped, on the
+/// slab `z < zs`.
+fn distance_field(st: &State, zs: usize, dmax: u8) -> Vec<u8> {
+    let g = st.g;
+    let mut d = vec![0u8; g[0] * g[1] * zs];
+    let cap = dmax as usize;
+    for z in 0..zs {
+        for y in 0..g[1] {
+            let row = (z * g[1] + y) * g[0];
+            let wy = (y + 1).min(g[1] - y).min(z + 1).min(cap);
+            for x in 0..g[0] {
+                d[row + x] = if st.occ[row + x] != 0 { 0 } else { (x + 1).min(g[0] - x).min(wy) as u8 };
+            }
+        }
+    }
+    let (sx, sy, sz) = (1usize, g[0], g[0] * g[1]);
+    for z in 0..zs {
+        for y in 0..g[1] {
+            let row = (z * g[1] + y) * g[0];
+            for x in 0..g[0] {
+                let i = row + x;
+                let mut v = d[i];
+                if x > 0 {
+                    v = v.min(d[i - sx].saturating_add(1));
+                }
+                if y > 0 {
+                    v = v.min(d[i - sy].saturating_add(1));
+                }
+                if z > 0 {
+                    v = v.min(d[i - sz].saturating_add(1));
+                }
+                d[i] = v;
+            }
+        }
+    }
+    for z in (0..zs).rev() {
+        for y in (0..g[1]).rev() {
+            let row = (z * g[1] + y) * g[0];
+            for x in (0..g[0]).rev() {
+                let i = row + x;
+                let mut v = d[i];
+                if x + 1 < g[0] {
+                    v = v.min(d[i + sx].saturating_add(1));
+                }
+                if y + 1 < g[1] {
+                    v = v.min(d[i + sy].saturating_add(1));
+                }
+                if z + 1 < zs {
+                    v = v.min(d[i + sz].saturating_add(1));
+                }
+                d[i] = v;
+            }
+        }
+    }
+    d
+}
+
+enum Found {
+    At(usize, [u16; 3]),
+    NoSpace,
+    NotRemovable,
+}
+
+/// Find the best position and orientation for a part among `cands`.
+/// `noise` = (seed, amplitude) perturbs the scores to diversify the search.
+fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>) -> Found {
+    let g = st.g;
+    let htop = st.height();
+    let fitting: Vec<usize> = (0..cands.len()).filter(|&i| (0..3).all(|a| cands[i].dims[a] <= g[a])).collect();
+    if fitting.is_empty() {
+        return Found::NoSpace;
+    }
+    let r = cands[fitting[0]].r;
+    let pzmax = fitting.iter().map(|&i| cands[i].dims[2]).max().unwrap();
+    let zs = (htop + r + 1 + pzmax).min(g[2]);
+    let nf = [good_size(g[0]), good_size(g[1]), good_size(zs)];
+    let fft = ctx.plan(nf);
+
+    // Grid fields on the slab and their spectra.
+    let mut kind = vec![0f32; fft.real_len()];
+    let mut phi = vec![0f32; fft.real_len()];
+    let dist = distance_field(st, zs, ctx.dmax);
+    for z in 0..zs {
+        for y in 0..g[1] {
+            let src = (z * g[1] + y) * g[0];
+            let dst = (z * nf[1] + y) * nf[0];
+            for x in 0..g[0] {
+                kind[dst + x] = if st.keep[src + x] != 0 { 1.0 } else { 0.0 };
+                phi[dst + x] = dist[src + x] as f32;
+            }
+        }
+    }
+    let mut fk = vec![Complex32::default(); fft.spec_len()];
+    let mut fd = vec![Complex32::default(); fft.spec_len()];
+    rayon::join(|| fft.forward(&kind, &mut fk, &mut Vec::new()), || fft.forward(&phi, &mut fd, &mut Vec::new()));
+    drop(kind);
+    drop(phi);
+
+    let keep_n = ctx.keep_per_orientation;
+    let per: Vec<Vec<(f32, usize, u32)>> = fitting
+        .par_iter()
+        .map(|&ci| {
+            let cp = &cands[ci];
+            let p = cp.dims;
+            if p[2] > zs {
+                return Vec::new();
+            }
+            let mut bufs = ctx.take_bufs();
+            let fm = ctx.mask_spec(cp, &fft, &mut bufs);
+            bufs.a.clear();
+            bufs.a.resize(fft.real_len(), 0.0);
+            bufs.b.clear();
+            bufs.b.resize(fft.real_len(), 0.0);
+            let Bufs { a, b, work, tmp } = &mut bufs;
+            fft.correlate(&fm, &fk, work, tmp, a);
+            let (xr, yr, zr) = (g[0] - p[0], g[1] - p[1], zs - p[2]);
+            let mut any = false;
+            'scan: for z in 0..=zr {
+                for y in 0..=yr {
+                    let row = (z * nf[1] + y) * nf[0];
+                    if a[row..=row + xr].iter().any(|v| *v < 0.5) {
+                        any = true;
+                        break 'scan;
+                    }
+                }
+            }
+            let mut best: Vec<(f32, usize, u32)> = Vec::new();
+            if any {
+                fft.correlate(&fm, &fd, work, tmp, b);
+                let inv_cells = 1.0 / cp.ncells.max(1) as f32;
+                let mut worst = f32::INFINITY;
+                for z in 0..=zr {
+                    let top = (z + p[2]) as f32;
+                    let hf = top / g[2] as f32;
+                    let zterm = ctx.p_height * hf * hf * hf + ctx.w_growth * (top - htop as f32).max(0.0);
+                    for y in 0..=yr {
+                        let row = (z * nf[1] + y) * nf[0];
+                        for x in 0..=xr {
+                            if a[row + x] >= 0.5 {
+                                continue;
+                            }
+                            let gi = ((z * g[1] + y) * g[0] + x) as u32;
+                            let mut s = b[row + x] * inv_cells + zterm;
+                            if let Some((seed, amp)) = noise {
+                                s += amp * hash01(seed ^ ((ci as u64) << 40) ^ gi as u64);
+                            }
+                            if best.len() < keep_n || s < worst {
+                                best.push((s, ci, gi));
+                                if best.len() >= 2 * keep_n {
+                                    best.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.2.cmp(&r.2)));
+                                    best.truncate(keep_n);
+                                    worst = best.last().unwrap().0;
+                                }
+                            }
+                        }
+                    }
+                }
+                best.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.2.cmp(&r.2)));
+                best.truncate(keep_n);
+            }
+            ctx.give_bufs(bufs);
+            best
+        })
+        .collect();
+
+    let mut all: Vec<(f32, usize, u32)> = per.into_iter().flatten().collect();
+    all.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.1.cmp(&r.1)).then(l.2.cmp(&r.2)));
+    let mut saw_free = false;
+    for (_, ci, gi) in all {
+        let gi = gi as usize;
+        let q = [(gi % g[0]) as u16, ((gi / g[0]) % g[1]) as u16, (gi / (g[0] * g[1])) as u16];
+        let cp = &cands[ci];
+        if !st.free_exact(cp, q) {
+            continue;
+        }
+        saw_free = true;
+        if st.escape(cp, q).is_some() {
+            return Found::At(ci, q);
+        }
+    }
+    if saw_free {
+        Found::NotRemovable
+    } else {
+        Found::NoSpace
+    }
+}
+
+/// The objective, in the order of the brief (decision 3 for the third term).
+#[derive(Clone, Debug, PartialEq)]
+struct Objective {
+    /// Placed volume per priority level, highest priority first.
+    placed: Vec<(i32, f64)>,
+    height: usize,
+    mean_height: f64,
+}
+
+impl Objective {
+    fn of(st: &State, prep: &Prepared) -> Objective {
+        let mut by: Vec<(i32, f64)> = Vec::new();
+        let (mut vol, mut weighted) = (0.0, 0.0);
+        for p in &st.placed {
+            let part = prep.instances[p.inst as usize].0 as usize;
+            let v = prep.volume_mm3[part];
+            let pr = prep.job.parts[part].priority;
+            match by.iter_mut().find(|e| e.0 == pr) {
+                Some(e) => e.1 += v,
+                None => by.push((pr, v)),
+            }
+            vol += v;
+            weighted += v * (p.q[2] as f64 + p.cp.dims[2] as f64 / 2.0);
+        }
+        by.sort_by(|a, b| b.0.cmp(&a.0));
+        Objective { placed: by, height: st.height(), mean_height: if vol > 0.0 { weighted / vol } else { 0.0 } }
+    }
+
+    fn better_than(&self, o: &Objective) -> bool {
+        let mut prios: Vec<i32> = self.placed.iter().chain(o.placed.iter()).map(|e| e.0).collect();
+        prios.sort_by(|a, b| b.cmp(a));
+        prios.dedup();
+        for pr in prios {
+            let a = self.placed.iter().find(|e| e.0 == pr).map(|e| e.1).unwrap_or(0.0);
+            let b = o.placed.iter().find(|e| e.0 == pr).map(|e| e.1).unwrap_or(0.0);
+            if (a - b).abs() > 1e-9 * a.abs().max(b.abs()).max(1.0) {
+                return a > b;
+            }
+        }
+        if self.height != o.height {
+            return self.height < o.height;
+        }
+        self.mean_height < o.mean_height - 1e-9
+    }
+}
+
+pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
+    let t_pack = Instant::now();
+    let params = &prep.params;
+    let geo = choose_geometry(params);
+    let rule = LinearDiagonalRule { gap_linear: params.gap_linear_voxels as i64, gap_diagonal: params.gap_diagonal_voxels as i64 };
+    let elem = rule.coarse_element(geo.k);
+    ctl.report(Stage::Prepare, 0.02, "Voxelizing parts on the packing grid", 0, 0.0, 0.0, 0);
+
+    // Orientation masks for every part, deduplicated by content.
+    let cands: Vec<Vec<Arc<CPart>>> = prep
+        .job
+        .parts
+        .par_iter()
+        .enumerate()
+        .map(|(pi, part)| {
+            let mut out: Vec<Arc<CPart>> = Vec::new();
+            for &(rot, _) in &prep.fits[pi] {
+                let mask = prep.cache.grid(part, rot, geo.cell_nm);
+                if (0..3).any(|a| mask.dims[a] > geo.g[a]) {
+                    continue;
+                }
+                let digest = mask.digest();
+                if out.iter().any(|c| c.digest == digest) {
+                    continue;
+                }
+                out.push(Arc::new(CPart::new(rot, mask, &elem)));
+            }
+            out
+        })
+        .collect();
+
+    let ctx = Ctx {
+        geo,
+        plans: Mutex::new(HashMap::new()),
+        mask_specs: Mutex::new((0, HashMap::new())),
+        bufs: Mutex::new(Vec::new()),
+        p_height: 12.0 * geo.g[2] as f32,
+        w_growth: 6.0,
+        dmax: 12,
+        keep_per_orientation: 24,
+    };
+
+    // Largest first, within priority.
+    let mut order: Vec<u32> = (0..prep.instances.len() as u32).filter(|&i| !prep.fits[prep.instances[i as usize].0 as usize].is_empty()).collect();
+    let key = |i: u32| {
+        let (part, copy) = prep.instances[i as usize];
+        let d = prep.fits[part as usize][0].1;
+        (-(prep.job.parts[part as usize].priority as i64), -(d[0] as i64 * d[1] as i64 * d[2] as i64), part, copy)
+    };
+    order.sort_by_key(|&i| key(i));
+
+    let total = order.len().max(1);
+    let mut st = State::new(geo.g);
+    let mut reasons: HashMap<u32, UnplacedReason> = HashMap::new();
+    let live = |st: &State| -> (usize, f64, f64) {
+        let h_vox = if st.placed.is_empty() { 0 } else { geo.origin + st.height() as i64 * geo.k };
+        let h_mm = prep.grid.vox_to_mm(h_vox);
+        let vol: f64 = st.placed.iter().map(|p| prep.volume_mm3[prep.instances[p.inst as usize].0 as usize]).sum();
+        let bv = params.build_volume_mm;
+        (st.placed.len(), h_mm, if h_mm > 0.0 { vol / (bv[0] * bv[1] * h_mm) } else { 0.0 })
+    };
+    let search_deadline = params.time_budget_s * 0.5;
+    let mut stop = StopReason::SinglePass;
+    let mut rounds = 0u32;
+
+    // ---- construction ------------------------------------------------------
+    let mut interrupted = false;
+    for (n, &inst) in order.iter().enumerate() {
+        if ctl.cancelled() || ctl.elapsed() > search_deadline {
+            interrupted = true;
+            stop = if ctl.cancelled() { StopReason::Cancelled } else { StopReason::TimeBudget };
+            for &rest in &order[n..] {
+                reasons.insert(rest, UnplacedReason::NotAttempted);
+            }
+            break;
+        }
+        let part = prep.instances[inst as usize].0 as usize;
+        match find_place(&st, &cands[part], &ctx, None) {
+            Found::At(ci, q) => st.place(inst, &cands[part][ci], q),
+            Found::NoSpace => {
+                reasons.insert(inst, UnplacedReason::NoSpace);
+            }
+            Found::NotRemovable => {
+                reasons.insert(inst, UnplacedReason::NotRemovable);
+            }
+        }
+        let (placed, h, dens) = live(&st);
+        ctl.report(Stage::Pack, 0.05 + 0.45 * (n + 1) as f32 / total as f32, "Placing parts", placed, h, dens, 0);
+    }
+    rounds += 1;
+
+    // ---- large-neighbourhood search ------------------------------------------
+    if !interrupted && params.tuning.search && order.len() > 1 {
+        let mut best = Objective::of(&st, prep);
+        let mut stall = 0u32;
+        let mut round = 0u32;
+        loop {
+            if stall >= params.tuning.stall_rounds {
+                stop = StopReason::Converged;
+                break;
+            }
+            if let Some(max) = params.tuning.max_rounds {
+                if rounds >= max {
+                    stop = StopReason::RoundLimit;
+                    break;
+                }
+            }
+            if ctl.cancelled() {
+                stop = StopReason::Cancelled;
+                break;
+            }
+            if ctl.elapsed() > search_deadline {
+                stop = StopReason::TimeBudget;
+                break;
+            }
+            round += 1;
+            let mut rng = Rng(params.seed ^ (round as u64).wrapping_mul(0xa076_1d64_78bd_642f));
+            let snapshot = st.clone();
+            let snapshot_reasons = reasons.clone();
+            let h = st.height();
+            let band = ((0.08 + 0.37 * rng.unit()) * h as f64).ceil().max(1.0) as usize;
+            let limit = ((st.placed.len() as f64 * 0.4).ceil() as usize).max(3);
+            let mut lifted: Vec<u32> = Vec::new();
+            let mut pi = st.placed.len();
+            while pi > 0 {
+                pi -= 1;
+                let top = st.placed[pi].q[2] as usize + st.placed[pi].cp.dims[2];
+                if top + band > h && lifted.len() < limit {
+                    lifted.push(st.remove(pi).inst);
+                }
+            }
+            lifted.extend(reasons.iter().filter(|(_, r)| **r != UnplacedReason::NotAttempted).map(|(i, _)| *i));
+            lifted.sort_unstable();
+            lifted.dedup();
+            for i in &lifted {
+                reasons.remove(i);
+            }
+            // Re-insert largest first, with the sizes perturbed.
+            let mut keyed: Vec<(i64, f64, u32)> = lifted
+                .iter()
+                .map(|&i| {
+                    let part = prep.instances[i as usize].0 as usize;
+                    let d = prep.fits[part][0].1;
+                    let vol = d[0] as f64 * d[1] as f64 * d[2] as f64;
+                    (-(prep.job.parts[part].priority as i64), -vol * (0.5 + rng.unit()), i)
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let noise = Some((rng.next(), 0.35f32));
+            let mut aborted = false;
+            for (_, _, inst) in keyed {
+                if ctl.cancelled() || ctl.elapsed() > search_deadline {
+                    aborted = true;
+                    break;
+                }
+                let part = prep.instances[inst as usize].0 as usize;
+                match find_place(&st, &cands[part], &ctx, noise) {
+                    Found::At(ci, q) => st.place(inst, &cands[part][ci], q),
+                    Found::NoSpace => {
+                        reasons.insert(inst, UnplacedReason::NoSpace);
+                    }
+                    Found::NotRemovable => {
+                        reasons.insert(inst, UnplacedReason::NotRemovable);
+                    }
+                }
+            }
+            if aborted {
+                st = snapshot;
+                reasons = snapshot_reasons;
+                continue; // the loop head records why we stop
+            }
+            rounds += 1;
+            let obj = Objective::of(&st, prep);
+            if obj.better_than(&best) {
+                best = obj;
+                stall = 0;
+            } else {
+                st = snapshot;
+                reasons = snapshot_reasons;
+                stall += 1;
+            }
+            let (placed, hmm, dens) = live(&st);
+            ctl.report(Stage::Pack, 0.5 + 0.2 * (stall as f32 / params.tuning.stall_rounds.max(1) as f32), "Improving the layout", placed, hmm, dens, rounds);
+        }
+    }
+    let pack_seconds = t_pack.elapsed().as_secs_f64();
+
+    // ---- refinement and conversion to print voxels -----------------------------
+    let t_refine = Instant::now();
+    let placements: Vec<Placement> = st
+        .placed
+        .iter()
+        .map(|p| {
+            let (part, copy) = prep.instances[p.inst as usize];
+            Placement {
+                part,
+                copy,
+                rotation: p.cp.rot,
+                translation: [
+                    (geo.origin + p.q[0] as i64 * geo.k) as i32,
+                    (geo.origin + p.q[1] as i64 * geo.k) as i32,
+                    (geo.origin + p.q[2] as i64 * geo.k) as i32,
+                ],
+            }
+        })
+        .collect();
+    let placements = if params.tuning.refine && !ctl.cancelled() { crate::refine::run(prep, &ctx.geo, placements, ctl) } else { placements };
+    let refine_seconds = t_refine.elapsed().as_secs_f64();
+
+    let mut layout = Layout { placements, unplaced: Vec::new() };
+    let mut un: Vec<(u32, UnplacedReason)> = reasons.into_iter().collect();
+    un.sort_by_key(|e| e.0);
+    for (inst, reason) in un {
+        let (part, copy) = prep.instances[inst as usize];
+        let detail = match reason {
+            UnplacedReason::NoSpace => "no free position was found for it".to_string(),
+            UnplacedReason::NotRemovable => "every free position would trap it behind other parts".to_string(),
+            UnplacedReason::NotAttempted => "the run stopped before it was tried".to_string(),
+            UnplacedReason::TooLarge => "it does not fit the build volume".to_string(),
+        };
+        layout.unplaced.push(UnplacedPart { part, copy, reason, detail });
+    }
+    // Parts that fit the volume but not the packing grid.
+    for (i, &(part, copy)) in prep.instances.iter().enumerate() {
+        let _ = i;
+        if !prep.fits[part as usize].is_empty() && cands[part as usize].is_empty() && !layout.unplaced.iter().any(|u| u.part == part && u.copy == copy) {
+            layout.unplaced.push(UnplacedPart {
+                part,
+                copy,
+                reason: UnplacedReason::NoSpace,
+                detail: "it only just fits the build volume and cannot be placed on the packing grid; reduce the wall margin or the packing cell size".into(),
+            });
+        }
+    }
+    PackResult { layout, rounds, stop_reason: stop, pack_seconds, refine_seconds }
 }

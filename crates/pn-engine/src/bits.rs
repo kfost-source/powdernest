@@ -89,3 +89,68 @@ impl Bits3 {
         h
     }
 }
+
+impl Bits3 {
+    /// Call `f(x, y, z)` for every set cell.
+    #[inline]
+    pub fn for_each(&self, mut f: impl FnMut(usize, usize, usize)) {
+        for z in 0..self.dims[2] {
+            for y in 0..self.dims[1] {
+                let r = self.row(y, z);
+                for i in 0..self.wpr {
+                    let mut w = self.d[r + i];
+                    while w != 0 {
+                        let b = w.trailing_zeros() as usize;
+                        f(i * 64 + b, y, z);
+                        w &= w - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `self[p] |= src[p - off]` for every cell of `src` that lands inside
+    /// `self`. The two grids may have different dimensions.
+    pub fn or_from(&mut self, src: &Bits3, off: [isize; 3]) {
+        let nx = self.dims[0] as isize;
+        for sz in 0..src.dims[2] {
+            let z = sz as isize + off[2];
+            if z < 0 || z >= self.dims[2] as isize {
+                continue;
+            }
+            for sy in 0..src.dims[1] {
+                let y = sy as isize + off[1];
+                if y < 0 || y >= self.dims[1] as isize {
+                    continue;
+                }
+                let sr = src.row(sy, sz);
+                let dr = self.row(y as usize, z as usize);
+                for i in 0..src.wpr {
+                    let mut w = src.d[sr + i];
+                    if w == 0 {
+                        continue;
+                    }
+                    // bit b of this word goes to x = i*64 + b + off[0]
+                    let mut base = i as isize * 64 + off[0];
+                    if base >= nx || base <= -64 {
+                        continue;
+                    }
+                    if base < 0 {
+                        w >>= (-base) as u32;
+                        base = 0;
+                    }
+                    let wi = base as usize / 64;
+                    let sh = (base as usize % 64) as u32;
+                    let room = nx as usize - base as usize;
+                    if room < 64 {
+                        w &= (1u64 << room) - 1;
+                    }
+                    self.d[dr + wi] |= w << sh;
+                    if sh != 0 && wi + 1 < self.wpr {
+                        self.d[dr + wi + 1] |= w >> (64 - sh);
+                    }
+                }
+            }
+        }
+    }
+}

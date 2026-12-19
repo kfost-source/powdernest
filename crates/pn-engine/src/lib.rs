@@ -6,10 +6,13 @@
 
 pub mod baseline;
 pub mod bits;
+pub mod fft;
+pub mod gen;
 pub mod metrics;
 pub mod pack;
 pub mod pipeline;
 pub mod prep;
+pub mod refine;
 pub mod rule;
 pub mod shapes;
 pub mod vox;

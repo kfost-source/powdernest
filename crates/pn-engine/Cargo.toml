@@ -13,3 +13,6 @@ serde_json.workspace = true
 rayon.workspace = true
 rustfft.workspace = true
 pn-sys = { path = "../pn-sys" }
+pn-io = { path = "../pn-io" }
+pn-gen = { path = "../pn-gen" }
+realfft = "3.5.1"

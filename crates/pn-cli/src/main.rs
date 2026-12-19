@@ -1,0 +1,289 @@
+//! `pnest`: the PowderNest command line.
+
+mod args;
+
+use args::Args;
+use pn_engine::pipeline::{self, NestOptions, PackerKind, Progress};
+use pn_model::{Job, Params, PrinterProfile, RotationMode};
+use std::path::Path;
+use std::sync::Arc;
+
+const USAGE: &str = "\
+pnest — PowderNest command line
+
+USAGE
+  pnest nest [FILES...] [options]     nest model files and/or a random job
+  pnest info                          show the detected hardware and defaults
+  pnest help
+
+NEST OPTIONS
+  --random PRESET     add a random job: many_small, mixed, large_with_filler, adversarial
+  --count N           number of random part instances (default 30)
+  --fill F            target fill fraction 0..1 for the random job (replaces --count)
+  --size-min MM, --size-max MM   size range of random parts
+  --units U           units of STL/OBJ files: um, mm, cm, m, in (default mm)
+  --qty N             copies of each loaded file (default 1)
+  --voxel UM          voxel size in micrometres (default from the printer profile)
+  --build X,Y,Z       build volume in mm (default from the printer profile)
+  --gap-linear N, --gap-diagonal N, --margin N     in voxels
+  --rotation MODE     none, 90 or 45 (default 90)
+  --no-concavities    do not place parts inside concavities of other parts
+  --packer KIND       true (default) or bbox
+  --time S            time budget in seconds (default 300)
+  --memory GB         memory budget (default half of installed RAM)
+  --threads N         worker threads (default: number of performance cores)
+  --seed N            seed for all randomness (default 0)
+  --cells N           packing grid target cell count
+  --max-rounds N      cap on search rounds
+  --no-search, --no-refine
+  --profile FILE      printer profile JSON
+  --json              print the metrics and verifier report as JSON
+  --quiet             no progress output
+";
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let code = match run(argv) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn run(argv: Vec<String>) -> Result<i32, String> {
+    let Some(cmd) = argv.first().cloned() else {
+        print!("{USAGE}");
+        return Ok(0);
+    };
+    let mut args = Args::new(argv[1..].to_vec());
+    match cmd.as_str() {
+        "help" | "--help" | "-h" => {
+            print!("{USAGE}");
+            Ok(0)
+        }
+        "version" | "--version" => {
+            println!("pnest {}", pn_model::VERSION);
+            Ok(0)
+        }
+        "info" => cmd_info(),
+        "nest" => cmd_nest(&mut args),
+        other => Err(format!("unknown command '{other}'. Run 'pnest help'.")),
+    }
+}
+
+fn cmd_info() -> Result<i32, String> {
+    let sys = pipeline::system();
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    println!("PowderNest {}", pn_model::VERSION);
+    println!("OS        {}", sys.os);
+    println!("CPU       {} ({} cores: {} performance, {} efficiency)", sys.cpu.name, sys.cpu.physical, sys.cpu.performance.len(), sys.cpu.efficiency.len());
+    println!("Memory    {:.1} GB installed, {:.1} GB free", gb(sys.total_ram_bytes), gb(pn_sys::available_ram_bytes()));
+    for g in &sys.gpus {
+        println!("GPU       {} ({:.1} GB, via {})", g.name, gb(g.vram_bytes), g.source);
+    }
+    println!("Defaults  {} threads, {:.1} GB memory budget", pn_sys::default_threads(sys), gb(pn_sys::default_memory_budget_bytes(sys)));
+    Ok(0)
+}
+
+pub fn load_profile(args: &mut Args) -> Result<PrinterProfile, String> {
+    match args.value("--profile")? {
+        Some(p) => {
+            let text = std::fs::read_to_string(&p).map_err(|e| format!("cannot read printer profile {p}: {e}"))?;
+            PrinterProfile::from_json(&text)
+        }
+        None => Ok(PrinterProfile::builtin()),
+    }
+}
+
+pub fn params_from_args(args: &mut Args, profile: &PrinterProfile) -> Result<Params, String> {
+    let mut p = Params::from_profile(profile);
+    if let Some(v) = args.parse::<u32>("--voxel")? {
+        p.voxel_size_um = v;
+    }
+    if let Some(b) = args.value("--build")? {
+        let v: Vec<f64> = b.split(',').map(|s| s.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| "--build expects X,Y,Z in mm".to_string())?;
+        p.build_volume_mm = match v.len() {
+            1 => [v[0]; 3],
+            3 => [v[0], v[1], v[2]],
+            _ => return Err("--build expects X,Y,Z in mm (or one number for a cube)".into()),
+        };
+    }
+    if let Some(v) = args.parse::<u32>("--gap-linear")? {
+        p.gap_linear_voxels = v;
+    }
+    if let Some(v) = args.parse::<u32>("--gap-diagonal")? {
+        p.gap_diagonal_voxels = v;
+    }
+    if let Some(v) = args.parse::<u32>("--margin")? {
+        p.wall_margin_voxels = v;
+    }
+    if let Some(v) = args.value("--rotation")? {
+        p.rotation_mode = match v.as_str() {
+            "none" | "0" => RotationMode::None,
+            "90" | "90deg" => RotationMode::Ortho24,
+            "45" | "45deg" => RotationMode::Fine45,
+            _ => return Err("--rotation expects none, 90 or 45".into()),
+        };
+    }
+    if args.flag("--no-concavities") {
+        p.nest_in_concavities = false;
+    }
+    if let Some(v) = args.parse::<f64>("--time")? {
+        p.time_budget_s = v;
+    }
+    if let Some(v) = args.parse::<f64>("--memory")? {
+        p.memory_budget_gb = Some(v);
+    }
+    if let Some(v) = args.parse::<u32>("--threads")? {
+        p.threads = Some(v);
+    }
+    if let Some(v) = args.parse::<u64>("--seed")? {
+        p.seed = v;
+    }
+    if let Some(v) = args.parse::<u64>("--cells")? {
+        p.tuning.packing_cells_target = v;
+    }
+    if let Some(v) = args.parse::<u32>("--max-rounds")? {
+        p.tuning.max_rounds = Some(v);
+    }
+    if args.flag("--no-search") {
+        p.tuning.search = false;
+    }
+    if args.flag("--no-refine") {
+        p.tuning.refine = false;
+    }
+    Ok(p)
+}
+
+pub fn job_from_args(args: &mut Args, params: &Params) -> Result<(Job, Vec<String>), String> {
+    let mut job = Job::default();
+    let mut notes = Vec::new();
+    let unit = match args.value("--units")? {
+        Some(u) => pn_io::Unit::parse(&u).ok_or_else(|| format!("unknown unit '{u}': use um, mm, cm, m or in"))?,
+        None => pn_io::Unit::Mm,
+    };
+    let qty = args.parse::<u32>("--qty")?.unwrap_or(1).max(1);
+    let random = args.value("--random")?;
+    let count = args.parse::<usize>("--count")?;
+    let fill = args.parse::<f64>("--fill")?;
+    let smin = args.parse::<f64>("--size-min")?;
+    let smax = args.parse::<f64>("--size-max")?;
+    if let Some(name) = random {
+        let preset = pn_gen::Preset::parse(&name).ok_or_else(|| format!("unknown preset '{name}': use many_small, mixed, large_with_filler or adversarial"))?;
+        let mut spec = pn_gen::GenSpec::new(params.seed, preset, count.unwrap_or(30), params.build_volume_mm);
+        spec.target_fill = fill;
+        if smin.is_some() || smax.is_some() {
+            let lo = smin.unwrap_or(1.0);
+            spec.size = Some(pn_gen::SizeRange::AbsoluteMm { min: lo, max: smax.unwrap_or(lo * 4.0) });
+        }
+        let (j, n) = pn_engine::gen::generate_job(&spec);
+        job.parts.extend(j.parts);
+        notes.extend(n);
+    }
+    let opts = pn_io::ImportOptions { unit, ..Default::default() };
+    for f in args.positionals() {
+        match pn_io::import_file(Path::new(&f), &opts) {
+            Ok(mut part) => {
+                part.quantity = qty;
+                if let Some(s) = part.report.summary() {
+                    notes.push(format!("{}: repaired ({s})", part.name));
+                }
+                job.parts.push(part);
+            }
+            Err(e) => return Err(format!("{e}")),
+        }
+    }
+    Ok((job, notes))
+}
+
+fn cmd_nest(args: &mut Args) -> Result<i32, String> {
+    let profile = load_profile(args)?;
+    let params = params_from_args(args, &profile)?;
+    let packer = match args.value("--packer")?.as_deref() {
+        None | Some("true") | Some("true_shape") => PackerKind::TrueShape,
+        Some("bbox") | Some("bounding_box") => PackerKind::BoundingBox,
+        Some(o) => return Err(format!("unknown packer '{o}': use true or bbox")),
+    };
+    let json = args.flag("--json");
+    let quiet = args.flag("--quiet") || json;
+    let (job, notes) = job_from_args(args, &params)?;
+    args.finish()?;
+    for n in &notes {
+        eprintln!("note: {n}");
+    }
+    let mut opts = NestOptions { packer, ..Default::default() };
+    if !quiet {
+        let last = std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(10));
+        opts.progress = Some(Arc::new(move |p: &Progress| {
+            let mut l = last.lock().unwrap();
+            if l.elapsed().as_secs_f64() >= 1.0 || p.fraction >= 1.0 {
+                *l = std::time::Instant::now();
+                eprintln!("[{:6.1}s] {:<34} {}/{} placed, height {:.2} mm, density {:.1}%", p.elapsed_s, p.message, p.placed, p.requested, p.height_mm, p.density * 100.0);
+            }
+        }));
+    }
+    let out = pipeline::nest(&job, &params, &profile, &opts).map_err(|e| e.to_string())?;
+    if json {
+        let v = serde_json::json!({ "metrics": out.metrics, "verify": out.verify, "params": out.params, "packer": out.packer.as_str(), "warnings": out.warnings });
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+    } else {
+        print_summary(&out, &job);
+    }
+    Ok(if out.verify.pass { 0 } else { 1 })
+}
+
+pub fn print_summary(out: &pn_engine::NestOutcome, job: &Job) {
+    let m = &out.metrics;
+    let gap = |v: Option<u32>, req: u32| match v {
+        Some(g) => format!("{g} voxels ({:.3} mm) against {req} requested", out.params.gap_mm(g)),
+        None => format!("more than {} voxels against {req} requested", req + m.gap_search_extra),
+    };
+    println!();
+    println!("Packer            {}", out.packer.as_str());
+    println!("Parts placed      {} of {}", m.parts_placed, m.parts_requested);
+    println!("Build height      {:.3} mm ({} voxels)", m.build_height_mm, m.build_height_voxels);
+    println!("Packing density   {:.2}%", m.packing_density * 100.0);
+    println!("Volume utilization {:.2}%", m.volume_utilization * 100.0);
+    println!("Smallest gap      linear {}", gap(m.min_gap_linear, m.gap_linear_requested));
+    println!("                  diagonal {}", gap(m.min_gap_diagonal, m.gap_diagonal_requested));
+    println!("Verifier          {}", if out.verify.pass { "PASS" } else { "FAIL" });
+    for v in out.verify.violations.iter().take(10) {
+        println!("                  {}: {}", v.check, v.message);
+    }
+    println!("Search            {} round(s), {}", m.search_rounds, out.stop_reason.describe());
+    println!(
+        "Time              {:.2} s total (prepare {:.2}, pack {:.2}, refine {:.2}, verify {:.2})",
+        m.seconds.total, m.seconds.prepare, m.seconds.pack, m.seconds.refine, m.seconds.verify
+    );
+    println!("CPU time          {:.2} s on {} threads", m.cpu_time_s, m.threads);
+    println!("Peak memory       {:.2} GB", m.peak_memory_bytes as f64 / (1u64 << 30) as f64);
+    if let Some(e) = &m.energy {
+        match e.total_j {
+            Some(j) => println!(
+                "Energy            {:.1} J ({}: CPU package {:.1} J via {}, GPU {} via {})",
+                j,
+                e.source,
+                e.cpu_package_j.unwrap_or(0.0),
+                e.cpu_method,
+                e.gpu_j.map(|g| format!("{g:.1} J")).unwrap_or_else(|| "n/a".into()),
+                e.gpu_method
+            ),
+            None => println!("Energy            not measurable here; CPU time is the proxy ({:.2} s)", m.cpu_time_s),
+        }
+    }
+    for w in &out.warnings {
+        println!("WARNING           {w}");
+    }
+    if !out.layout.unplaced.is_empty() {
+        println!("Unplaced parts    {}", out.layout.unplaced.len());
+        for u in out.layout.unplaced.iter().take(12) {
+            println!("                  {} copy {}: {}", job.parts[u.part as usize].name, u.copy + 1, u.detail);
+        }
+        if out.layout.unplaced.len() > 12 {
+            println!("                  … and {} more", out.layout.unplaced.len() - 12);
+        }
+    }
+}

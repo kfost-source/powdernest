@@ -1,0 +1,10 @@
+[package]
+name = "pn-gen"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "PowderNest seeded random part generator (test and benchmark input)"
+
+[dependencies]
+pn-model = { path = "../pn-model" }
+serde.workspace = true
