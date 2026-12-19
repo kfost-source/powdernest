@@ -82,7 +82,7 @@ fn check(name: &str, img: &[u8]) {
 #[test]
 fn offscreen_views() {
     let scene = shapes::demo_scene();
-    let selected = Some(4);
+    let selected = Some(10);
 
     let Some(iso) = render(&scene, ViewPreset::Iso, None, selected) else { return };
     check("iso", &iso);

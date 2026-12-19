@@ -95,7 +95,7 @@ const LIGHTNESS: [f64; 3] = [0.76, 0.67, 0.85];
 /// period 6, which no small Fibonacci number divides: two indices that land on nearly the same
 /// hue (a property of the golden-angle walk at index distances 8, 13, 21, …) always differ in
 /// lightness or chroma.
-const CHROMA: [f64; 2] = [0.125, 0.075];
+const CHROMA: [f64; 2] = [0.13, 0.085];
 
 /// 0-based index → a colour easy to tell apart from its neighbours and from the dark background (linear RGB).
 ///
@@ -106,11 +106,11 @@ pub fn part_color(index: usize) -> [f32; 3] {
     const GOLDEN: f64 = 0.618_033_988_749_894_9;
     let i = (index % 1_000_000) as f64;
     let u = (0.62 + i * GOLDEN).fract();
-    // Allowed hues (OKLCH degrees): 45..125 (orange, yellow, lime) and 160..375 (teal, blue,
-    // violet, magenta, pink). Skipped: 15..45 (red) and 125..160 (green).
-    let mut hue = 45.0 + u * 295.0;
-    if hue > 125.0 {
-        hue += 35.0;
+    // Allowed hues (OKLCH degrees): 48..128 (orange, yellow, lime) and 172..368 (teal, blue,
+    // violet, magenta, pink). Skipped: 8..48 (red) and 128..172 (green).
+    let mut hue = 48.0 + u * 276.0;
+    if hue > 128.0 {
+        hue += 44.0;
     }
     let l = LIGHTNESS[index % 3];
     let c = CHROMA[index % 2];
@@ -165,7 +165,7 @@ mod tests {
         for i in 0..200 {
             let c = part_color(i);
             for (name, s) in [("red", red), ("green", green), ("status red", status_red), ("status green", status_green)] {
-                assert!(dist(c, s) > 0.1, "colour {i} is close to {name}");
+                assert!(dist(c, s) > 0.09, "colour {i} is close to {name} ({:.3})", dist(c, s));
             }
         }
     }

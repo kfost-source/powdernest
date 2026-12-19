@@ -89,6 +89,8 @@ pub(crate) struct Pipelines {
     mesh: wgpu::RenderPipeline,
     outline: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
+    /// Lines without a depth test: the faint "ghost" of the axis triad behind parts.
+    xray: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     /// The target is a "gamma" (non-sRGB) format, so the shader encodes its linear result.
     pub encode_srgb: bool,
@@ -213,28 +215,32 @@ impl Pipelines {
             multiview_mask: None,
             cache: None,
         });
-        let lines = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("pn-view lines"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_line"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(line_layout)],
-            },
-            primitive: primitive(None),
-            depth_stencil: depth(false, wgpu::CompareFunction::LessEqual),
-            multisample,
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_line"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &blended,
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        Pipelines { mesh, outline, lines, layout, encode_srgb: !cfg.color.is_srgb() }
+        let line_pipeline = |label: &str, compare: wgpu::CompareFunction| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_line"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(line_layout.clone())],
+                },
+                primitive: primitive(None),
+                depth_stencil: depth(false, compare),
+                multisample,
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_line"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &blended,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let lines = line_pipeline("pn-view lines", wgpu::CompareFunction::LessEqual);
+        let xray = line_pipeline("pn-view ghost lines", wgpu::CompareFunction::Always);
+        Pipelines { mesh, outline, lines, xray, layout, encode_srgb: !cfg.color.is_srgb() }
     }
 }
 
@@ -367,8 +373,7 @@ pub(crate) struct DrawList {
     batches: Vec<Batch>,
     outlines: Vec<OutlineDraw>,
     lines: Option<wgpu::Buffer>,
-    line_count: u32,
-    label_count: u32,
+    counts: LineCounts,
     draw_labels: bool,
 }
 
@@ -402,12 +407,30 @@ pub(crate) fn draw(p: &Pipelines, d: &DrawList, rp: &mut wgpu::RenderPass<'_>) {
             }
         }
     }
-    let n = d.line_count + if d.draw_labels { d.label_count } else { 0 };
-    if let (Some(lines), true) = (&d.lines, n > 0) {
-        rp.set_pipeline(&p.lines);
+    if let Some(lines) = &d.lines {
+        let c = d.counts;
+        let labels = if d.draw_labels { c.labels } else { 0 };
         rp.set_vertex_buffer(0, lines.slice(..));
-        rp.draw(0..6, 0..n);
+        if c.plain + labels > 0 {
+            rp.set_pipeline(&p.lines);
+            rp.draw(0..6, 0..c.plain + labels);
+        }
+        let ghost_start = c.plain + c.labels;
+        let ghosts = c.ghost_axes + if d.draw_labels { c.ghost_labels } else { 0 };
+        if ghosts > 0 {
+            rp.set_pipeline(&p.xray);
+            rp.draw(0..6, ghost_start..ghost_start + ghosts);
+        }
     }
+}
+
+/// Layout of the line instance buffer: `[plain][labels][ghost axes][ghost labels]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LineCounts {
+    plain: u32,
+    labels: u32,
+    ghost_axes: u32,
+    ghost_labels: u32,
 }
 
 /// Result of a pick ray.
@@ -439,8 +462,10 @@ pub(crate) fn grid_step(volume: [f32; 3]) -> f32 {
     step
 }
 
-/// Wireframe box, floor grid, axis triad, clip rectangle; then the stroked axis letters.
-fn build_lines(volume: [f32; 3]) -> (Vec<LineInst>, u32, u32) {
+/// Wireframe box, floor grid, clip rectangle, axis triad; then the stroked axis letters; then
+/// faint copies of triad and letters that are drawn without a depth test, so the triad stays
+/// readable when a part sits in front of the origin.
+fn build_lines(volume: [f32; 3]) -> (Vec<LineInst>, LineCounts) {
     let v = sanitize_volume(volume);
     let mut out: Vec<LineInst> = Vec::new();
     fn line(out: &mut Vec<LineInst>, a: V3, b: V3, width: f32, color: [f32; 4], kind: f32, off: [f32; 4]) {
@@ -458,7 +483,7 @@ fn build_lines(volume: [f32; 3]) -> (Vec<LineInst>, u32, u32) {
             if x >= v[axis] - step * 1e-3 {
                 break;
             }
-            let alpha = if k % 5 == 0 { 0.135 } else { 0.060 };
+            let alpha = if k % 5 == 0 { 0.19 } else { 0.095 };
             let c = [grid[0], grid[1], grid[2], alpha];
             if axis == 0 {
                 line(&mut out, [x, 0.0, 0.0], [x, v[1], 0.0], 1.0, c, 0.0, none);
@@ -472,7 +497,7 @@ fn build_lines(volume: [f32; 3]) -> (Vec<LineInst>, u32, u32) {
     let corner = |i: usize| [if i & 1 == 0 { 0.0 } else { v[0] }, if i & 2 == 0 { 0.0 } else { v[1] }, if i & 4 == 0 { 0.0 } else { v[2] }];
     const EDGES: [(usize, usize); 12] = [(0, 1), (1, 3), (3, 2), (2, 0), (4, 5), (5, 7), (7, 6), (6, 4), (0, 4), (1, 5), (3, 7), (2, 6)];
     for (k, (a, b)) in EDGES.iter().enumerate() {
-        let alpha = if k < 4 { 0.42 } else { 0.26 };
+        let alpha = if k < 4 { 0.50 } else { 0.30 };
         line(&mut out, corner(*a), corner(*b), 1.2, [0.80, 0.84, 0.92, alpha], 0.0, none);
     }
 
@@ -504,7 +529,15 @@ fn build_lines(volume: [f32; 3]) -> (Vec<LineInst>, u32, u32) {
         }
     }
     let labels = out.len() as u32 - plain;
-    (out, plain, labels)
+
+    // Ghosts: the triad (the last three plain lines) and the letters again, faint.
+    let ghost = |l: &LineInst| LineInst { color: [l.color[0], l.color[1], l.color[2], l.color[3] * 0.30], ..*l };
+    let ghost_axes: Vec<LineInst> = out[plain as usize - 3..plain as usize].iter().map(ghost).collect();
+    let ghost_labels: Vec<LineInst> = out[plain as usize..].iter().map(ghost).collect();
+    let counts = LineCounts { plain, labels, ghost_axes: ghost_axes.len() as u32, ghost_labels: ghost_labels.len() as u32 };
+    out.extend(ghost_axes);
+    out.extend(ghost_labels);
+    (out, counts)
 }
 
 /// Axis labels sit at this multiple of the axis length from the origin.
@@ -527,8 +560,7 @@ pub(crate) struct Gfx {
     inst_buf: Option<wgpu::Buffer>,
     inst_capacity: usize,
     line_buf: Option<wgpu::Buffer>,
-    line_count: u32,
-    label_count: u32,
+    line_counts: LineCounts,
     draw_labels: bool,
 
     /// Highlight state the instance buffer was last written with.
@@ -557,8 +589,7 @@ impl Gfx {
             batches: Vec::new(),
             outlines: Vec::new(),
             lines: None,
-            line_count: 0,
-            label_count: 0,
+            counts: LineCounts::default(),
             draw_labels,
         });
         let mut gfx = Gfx {
@@ -575,8 +606,7 @@ impl Gfx {
             inst_buf: None,
             inst_capacity: 0,
             line_buf: None,
-            line_count: 0,
-            label_count: 0,
+            line_counts: LineCounts::default(),
             draw_labels,
             uploaded: None,
             list,
@@ -668,7 +698,7 @@ impl Gfx {
 
         if self.volume != volume || self.line_buf.is_none() {
             self.volume = volume;
-            let (lines, plain, labels) = build_lines(volume);
+            let (lines, counts) = build_lines(volume);
             self.line_buf = (!lines.is_empty()).then(|| {
                 self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("pn-view lines"),
@@ -676,8 +706,7 @@ impl Gfx {
                     usage: wgpu::BufferUsages::VERTEX,
                 })
             });
-            self.line_count = plain;
-            self.label_count = labels;
+            self.line_counts = counts;
         }
 
         if self.items.len() > self.inst_capacity || self.inst_buf.is_none() {
@@ -761,8 +790,7 @@ impl Gfx {
             batches,
             outlines,
             lines: self.line_buf.clone(),
-            line_count: self.line_count,
-            label_count: self.label_count,
+            counts: self.line_counts,
             draw_labels: self.draw_labels,
         });
     }
@@ -815,14 +843,6 @@ impl Gfx {
         }
         best.map(|(t, i)| Hit { id: self.items[i].id, t, center: self.items[i].aabb.center() })
     }
-
-    pub fn device(&self) -> &wgpu::Device {
-        &self.device
-    }
-
-    pub fn queue(&self) -> &wgpu::Queue {
-        &self.queue
-    }
 }
 
 #[cfg(test)]
@@ -857,17 +877,17 @@ mod tests {
     #[test]
     fn line_set_is_sane() {
         for v in [[100.0, 100.0, 100.0], [300.0, 250.0, 320.0], [10.0, 10.0, 10.0], [0.0, f32::NAN, -5.0], [1.0e9, 5.0, 5.0]] {
-            let (lines, plain, labels) = build_lines(v);
-            assert_eq!(lines.len() as u32, plain + labels);
-            assert_eq!(labels, 8);
-            assert!(plain >= 12 + 4 + 3 && plain < 5000, "{v:?}: {plain} lines");
+            let (lines, c) = build_lines(v);
+            assert_eq!(lines.len() as u32, c.plain + c.labels + c.ghost_axes + c.ghost_labels);
+            assert_eq!((c.labels, c.ghost_axes, c.ghost_labels), (8, 3, 8));
+            assert!(c.plain >= 12 + 4 + 3 && c.plain < 5000, "{v:?}: {} lines", c.plain);
             assert!(lines.iter().all(|l| l.a.iter().chain(&l.b).chain(&l.color).chain(&l.off).all(|x| x.is_finite())));
         }
         assert_eq!(grid_step([100.0, 100.0, 100.0]), 10.0);
         assert_eq!(grid_step([300.0, 300.0, 300.0]), 10.0);
         assert_eq!(grid_step([10.0, 10.0, 10.0]), 1.0);
         // 9 + 9 grid lines for a 100 mm floor.
-        let (_, plain, _) = build_lines([100.0, 100.0, 100.0]);
-        assert_eq!(plain, 18 + 12 + 4 + 3);
+        let (_, c) = build_lines([100.0, 100.0, 100.0]);
+        assert_eq!(c.plain, 18 + 12 + 4 + 3);
     }
 }

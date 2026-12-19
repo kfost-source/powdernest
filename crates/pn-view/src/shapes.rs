@@ -70,7 +70,7 @@ pub fn placement(translate: [f32; 3], rot_z_deg: f32, scale: [f32; 3]) -> [[f32;
 /// stacked in two layers. Item ids are 0..13 and colours are `part_color(id)`.
 pub fn demo_scene() -> Scene {
     let cube = Arc::new(cuboid([1.0, 1.0, 1.0]));
-    let sphere = Arc::new(uv_sphere(1.0, 64, 32));
+    let sphere = Arc::new(uv_sphere(1.0, 96, 48));
     let mut items = Vec::new();
     let mut add = |mesh: usize, transform: [[f32; 4]; 4]| {
         let id = items.len() as u32;

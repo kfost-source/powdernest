@@ -13,6 +13,9 @@ pnest — PowderNest command line
 
 USAGE
   pnest nest [FILES...] [options]     nest model files and/or a random job
+  pnest verify MANIFEST               re-import the parts of an exported job and verify its layout
+  pnest replay MANIFEST               nest again from a manifest and compare with its layout
+  pnest generate [options]            write random parts to disk (--preset, --count, --seed, --build, --out, --format stl|3mf)
   pnest info                          show the detected hardware and defaults
   pnest help
 
@@ -37,6 +40,9 @@ NEST OPTIONS
   --max-rounds N      cap on search rounds
   --no-search, --no-refine
   --profile FILE      printer profile JSON
+  --out DIR           export the verified job (manifest + 3MF) to DIR
+  --name NAME         base name of the exported files (default 'job')
+  --approve           mark the exported manifest as approved by the operator
   --json              print the metrics and verifier report as JSON
   --quiet             no progress output
 ";
@@ -70,6 +76,9 @@ fn run(argv: Vec<String>) -> Result<i32, String> {
         }
         "info" => cmd_info(),
         "nest" => cmd_nest(&mut args),
+        "verify" => cmd_verify(&mut args),
+        "replay" => cmd_replay(&mut args),
+        "generate" => cmd_generate(&mut args),
         other => Err(format!("unknown command '{other}'. Run 'pnest help'.")),
     }
 }
@@ -209,6 +218,9 @@ fn cmd_nest(args: &mut Args) -> Result<i32, String> {
     };
     let json = args.flag("--json");
     let quiet = args.flag("--quiet") || json;
+    let out_dir = args.value("--out")?;
+    let name = args.value("--name")?.unwrap_or_else(|| "job".into());
+    let approve = args.flag("--approve");
     let (job, notes) = job_from_args(args, &params)?;
     args.finish()?;
     for n in &notes {
@@ -232,7 +244,91 @@ fn cmd_nest(args: &mut Args) -> Result<i32, String> {
     } else {
         print_summary(&out, &job);
     }
+    if let Some(dir) = out_dir {
+        let paths = pn_engine::export::export_job(Path::new(&dir), &name, &job, &out, &profile, approve)?;
+        eprintln!("exported {} and {}", paths.manifest.display(), paths.build_3mf.display());
+    }
     Ok(if out.verify.pass { 0 } else { 1 })
+}
+
+fn cmd_verify(args: &mut Args) -> Result<i32, String> {
+    let files = args.positionals();
+    args.finish()?;
+    let [file] = files.as_slice() else { return Err("verify expects one manifest file".into()) };
+    let path = Path::new(file);
+    let m = pn_engine::export::load_manifest(path)?;
+    let (job, layout) = pn_engine::export::job_from_manifest(&m, path)?;
+    let rep = pipeline::verify_layout(&job, &m.parameters, &layout, true);
+    println!("Manifest          {} (engine {}, created {})", file, m.engine_version, m.created_utc);
+    println!("Parts placed      {} of {}", rep.placed, rep.requested);
+    println!("Build height      {:.3} mm ({} voxels)", m.grid.vox_to_mm(rep.height_voxels), rep.height_voxels);
+    println!("Verifier          {}", if rep.pass { "PASS" } else { "FAIL" });
+    for v in rep.violations.iter().take(20) {
+        println!("                  {}: {}", v.check, v.message);
+    }
+    println!("Time              {:.2} s", rep.seconds.total);
+    Ok(if rep.pass { 0 } else { 1 })
+}
+
+fn cmd_replay(args: &mut Args) -> Result<i32, String> {
+    let files = args.positionals();
+    args.finish()?;
+    let [file] = files.as_slice() else { return Err("replay expects one manifest file".into()) };
+    let path = Path::new(file);
+    let m = pn_engine::export::load_manifest(path)?;
+    let (job, layout) = pn_engine::export::job_from_manifest(&m, path)?;
+    let mut params = m.parameters.clone();
+    if m.stop_reason == "time_budget" || m.stop_reason == "cancelled" {
+        // The original run was cut off; replay to the round it reached.
+        params.tuning.max_rounds = Some(m.search_rounds);
+        params.time_budget_s = params.time_budget_s.max(3600.0);
+        eprintln!("note: the original run stopped at {}; replaying {} round(s). A run cut off mid-round may not replay exactly.", m.stop_reason, m.search_rounds);
+    }
+    let opts = NestOptions { packer: m.packer, measure_energy: false, ..Default::default() };
+    let out = pipeline::nest(&job, &params, &m.printer_profile, &opts).map_err(|e| e.to_string())?;
+    let mut a = layout.placements.clone();
+    let mut b = out.layout.placements.clone();
+    a.sort_by_key(|p| (p.part, p.copy));
+    b.sort_by_key(|p| (p.part, p.copy));
+    if a == b {
+        println!("Replay            reproduced exactly: {} placements identical", a.len());
+        Ok(0)
+    } else {
+        let same = a.iter().filter(|p| b.contains(p)).count();
+        println!("Replay            DIFFERENT: {} of {} placements identical ({} in the replay)", same, a.len(), b.len());
+        Ok(1)
+    }
+}
+
+fn cmd_generate(args: &mut Args) -> Result<i32, String> {
+    let profile = load_profile(args)?;
+    let params = params_from_args(args, &profile)?;
+    let preset_name = args.value("--preset")?.unwrap_or_else(|| "mixed".into());
+    let preset = pn_gen::Preset::parse(&preset_name).ok_or_else(|| format!("unknown preset '{preset_name}'"))?;
+    let count = args.parse::<usize>("--count")?.unwrap_or(30);
+    let out = args.value("--out")?.ok_or("generate needs --out DIR")?;
+    let format = args.value("--format")?.unwrap_or_else(|| "3mf".into());
+    let mut spec = pn_gen::GenSpec::new(params.seed, preset, count, params.build_volume_mm);
+    spec.target_fill = args.parse::<f64>("--fill")?;
+    args.finish()?;
+    let (job, notes) = pn_engine::gen::generate_job(&spec);
+    for n in &notes {
+        eprintln!("note: {n}");
+    }
+    std::fs::create_dir_all(&out).map_err(|e| format!("cannot create {out}: {e}"))?;
+    for p in &job.parts {
+        let path = Path::new(&out).join(format!("{}.{}", p.name, if format == "stl" { "stl" } else { "3mf" }));
+        let f = std::fs::File::create(&path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        let mut w = std::io::BufWriter::new(f);
+        if format == "stl" {
+            pn_io::write_stl_binary(&p.mesh, &mut w).map_err(|e| e.to_string())?;
+        } else {
+            let ident = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]];
+            pn_io::write_3mf(&[pn_io::TmfObject { name: &p.name, mesh: &p.mesh }], &[pn_io::TmfItem { object: 0, transform: ident }], w).map_err(|e| e.to_string())?;
+        }
+    }
+    println!("wrote {} part file(s) to {} ({} instances with quantities)", job.parts.len(), out, job.instance_count());
+    Ok(0)
 }
 
 pub fn print_summary(out: &pn_engine::NestOutcome, job: &Job) {
