@@ -43,3 +43,33 @@ The first scenario definitions were replaced before this baseline was taken: wit
 
 ## Iterations
 
+### How candidates were screened
+
+Layout quality is chaotic in the small: changing a score weight moves one job's build height by ±2–4% in either direction. A single scenario therefore cannot tell a real quality change from scatter. Candidates were first screened on **tuning seeds only** (seeds 31–34, never the held-out seeds), averaging build height over four seeds for each of three job types: a dense mixed job in a 50 mm cube, 300 small parts in a 40 mm cube, and a Reference-sized job (200 mixed parts, 300 mm cube, 50 µm). Time budgets were generous so that no run was cut off. Changes that survived screening were then evaluated one at a time on the held-out set and the Reference scenario, three runs each.
+
+Screen A, first complete version plus the fixes of iterations 2 and 3 (mean build height in mm; time and energy summed over the twelve runs):
+
+| Variant | Mixed | Small | Reference-sized | Time | Energy |
+|---|---|---|---|---|---|
+| Construction only (no improvement search) | 38.18 | 11.05 | 82.06 | 287 s | 16.9 kJ |
+| Lift-and-reinsert search, stop after 2 stalled rounds | 38.00 | 10.93 | 82.06 | 636 s | 38.2 kJ |
+| Restart search, stop after 2 stalled rounds | 38.05 | 10.83 | 81.33 | 895 s | 54.3 kJ |
+| Batch placement, 8 copies | 38.43 | 11.12 | 82.31 | 161 s | 9.4 kJ |
+| Batch placement + restart search | 38.38 | 11.15 | 81.96 | 371 s | 22.7 kJ |
+| Gap-aware cell size | 38.18 | 10.43 | 82.06 | 261 s | 15.6 kJ |
+
+Screen B, batch placement and gap-aware cells at different packing-grid budgets:
+
+| Cell budget | Mixed | Small | Reference-sized | Time | Energy |
+|---|---|---|---|---|---|
+| 4 million | 38.43 | 10.60 | 82.31 | 158 s | 9.0 kJ |
+| 8 million | 38.43 | 9.95 | 80.23 | 231 s | 13.8 kJ |
+| 12 million | 38.43 | 9.95 | 80.38 | 270 s | 16.9 kJ |
+| 16 million | 37.33 | 9.95 | 78.53 | 722 s | 46.4 kJ |
+
+What the screens say:
+
+- **The improvement search is the biggest weakness.** In the first complete version it took 2–3× the energy of construction for 0–1% of build height. On the Reference scenario the baseline spent about 57 of its 80 packing seconds on 11 search rounds that did not lower the build height at all. The four Reference-sized seeds give 67.2, 102.8, 89.0 and 69.4 mm with or without search: the height of such jobs is set by how the few large parts stack, which re-inserting the top layer cannot change.
+- **Packing-grid resolution is what moves build height**, and a cell size that the gap divides evenly helps small-part jobs for free.
+- **Batch placement** roughly halves time and energy for a height change of about half a percent.
+

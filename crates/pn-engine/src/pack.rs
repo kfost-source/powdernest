@@ -54,7 +54,23 @@ pub fn choose_geometry(params: &Params) -> Geometry {
     }
     // A cell size with only small prime factors gives the refinement stage
     // a gentle chain of nested levels (k/2, k/4, … 1).
-    k = (good_size(k as usize) as i64).min(u[0].min(u[1]).min(u[2]).max(1));
+    let kmax = u[0].min(u[1]).min(u[2]).max(1);
+    k = (good_size(k as usize) as i64).min(kmax);
+    if params.tuning.gap_aware_cells {
+        // Among cell sizes up to 30% coarser, take the one whose keep-out
+        // radius overshoots the gap least: ceil(gap / k) * k - gap.
+        let gap = params.gap_linear_voxels.max(params.gap_diagonal_voxels) as i64;
+        let waste = |k: i64| if gap == 0 { 0 } else { ((gap - 1) / k + 1) * k - gap };
+        let mut best = k;
+        let mut c = k;
+        while c <= (k * 13 + 9) / 10 && c <= kmax {
+            if good_size(c as usize) as i64 == c && waste(c) < waste(best) {
+                best = c;
+            }
+            c += 1;
+        }
+        k = best;
+    }
     Geometry { k, cell_nm: k * grid.voxel_nm, origin: m, g: [(u[0] / k).max(1) as usize, (u[1] / k).max(1) as usize, (u[2] / k).max(1) as usize] }
 }
 
@@ -506,7 +522,7 @@ struct Candidates {
 /// Find the best position and orientation for a part among `cands`.
 /// `noise` = (seed, amplitude) perturbs the scores to diversify the search.
 fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>) -> Found {
-    let c = candidates(st, cands, ctx, noise, ctx.keep_per_orientation);
+    let c = candidates(st, cands, ctx, noise, ctx.keep_per_orientation, true);
     let g = st.g;
     for (_, ci, gi, esc) in c.list {
         let gi = gi as usize;
@@ -548,10 +564,11 @@ fn place_batch(st: &mut State, insts: &[u32], cands: &[Arc<CPart>], ctx: &Ctx, n
             next += 1;
             continue;
         }
-        let keep = (ctx.keep_per_orientation * 4 * m).min(4096);
-        let c = candidates(st, cands, ctx, noise, keep);
+        let keep = (ctx.keep_per_orientation * 2 * m).min(1024);
+        let c = candidates(st, cands, ctx, noise, keep, false);
         let mut placed_now = 0usize;
-        for (_, ci, gi, esc) in c.list {
+        let mut trapped = false;
+        for (_, ci, gi, _) in c.list {
             if placed_now == m {
                 break;
             }
@@ -561,32 +578,36 @@ fn place_batch(st: &mut State, insts: &[u32], cands: &[Arc<CPart>], ctx: &Ctx, n
             if !st.free_exact(cp, q) {
                 continue;
             }
-            // the escape direction was found before the earlier copies of
-            // this batch were placed: find it again
-            let esc = if placed_now == 0 {
-                esc
-            } else {
-                match st.escape(cp, q) {
-                    Some(e) => e,
-                    None => continue,
-                }
+            let Some(esc) = st.escape(cp, q) else {
+                trapped = true;
+                continue;
             };
             st.place(insts[next], cp, q, esc);
             next += 1;
             placed_now += 1;
         }
         if placed_now == 0 {
-            let reason = if c.trapped { UnplacedReason::NotRemovable } else { UnplacedReason::NoSpace };
-            for &i in &insts[next..] {
-                reasons.insert(i, reason);
+            // None of the batch candidates could be used. Fall back to the
+            // careful single placement, which searches every free position.
+            match find_place(st, cands, ctx, noise) {
+                Found::At(ci, q, esc) => {
+                    st.place(insts[next], &cands[ci], q, esc);
+                    next += 1;
+                }
+                found => {
+                    let reason = if matches!(found, Found::NotRemovable) || trapped { UnplacedReason::NotRemovable } else { UnplacedReason::NoSpace };
+                    for &i in &insts[next..] {
+                        reasons.insert(i, reason);
+                    }
+                    next = insts.len();
+                }
             }
-            next = insts.len();
         }
     }
     next
 }
 
-fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>, keep_n: usize) -> Candidates {
+fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>, keep_n: usize, check_escape: bool) -> Candidates {
     let g = st.g;
     let htop = st.height();
     let fitting: Vec<usize> = (0..cands.len()).filter(|&i| (0..3).all(|a| cands[i].dims[a] <= g[a])).collect();
@@ -670,6 +691,40 @@ fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
         let mut best: Vec<(f32, usize, u32, u8)> = Vec::new();
         let mut trapped = false;
         let mut worst = f32::INFINITY;
+        if !check_escape {
+            // Batch mode: the candidates will serve several copies, so they
+            // must be distinct sites, not neighbouring shifts of one site.
+            // Keep the best position in each block the size of the part.
+            let bs = [p[0].max(4), p[1].max(4), p[2].max(4)];
+            let nb = [xr / bs[0] + 1, yr / bs[1] + 1, zr / bs[2] + 1];
+            let mut site: Vec<(f32, u32)> = vec![(f32::INFINITY, 0); nb[0] * nb[1] * nb[2]];
+            for z in 0..=zr {
+                let zt = zterm(z + p[2]);
+                for y in 0..=yr {
+                    let row = (z * nf[1] + y) * nf[0];
+                    let base = (z * g[1] + y) * g[0];
+                    let brow = ((z / bs[2]) * nb[1] + y / bs[1]) * nb[0];
+                    for x in 0..=xr {
+                        let gi = base + x;
+                        if free[gi / 64] >> (gi % 64) & 1 == 0 {
+                            continue;
+                        }
+                        let mut s = b[row + x] * inv_cells + zt;
+                        if let Some((seed, amp)) = noise {
+                            s += amp * hash01(seed ^ ((ci as u64) << 40) ^ gi as u64);
+                        }
+                        let e = &mut site[brow + x / bs[0]];
+                        if s < e.0 {
+                            *e = (s, gi as u32);
+                        }
+                    }
+                }
+            }
+            best = site.into_iter().filter(|e| e.0.is_finite()).map(|e| (e.0, ci, e.1, u8::MAX)).collect();
+            best.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.2.cmp(&r.2)));
+            best.truncate(keep_n);
+            return (best, false);
+        }
         for z in 0..=zr {
             let zt = zterm(z + p[2]);
             for y in 0..=yr {
@@ -686,10 +741,18 @@ fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
                     }
                     if best.len() < keep_n || s < worst {
                         // Only positions the part can later be removed from
-                        // are candidates.
-                        let Some(esc) = st.escape(cp, [x as u16, y as u16, z as u16]) else {
-                            trapped = true;
-                            continue;
+                        // are candidates. (A batch checks this later, when
+                        // it takes a candidate.)
+                        let esc = if check_escape {
+                            match st.escape(cp, [x as u16, y as u16, z as u16]) {
+                                Some(e) => e,
+                                None => {
+                                    trapped = true;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            u8::MAX
                         };
                         best.push((s, ci, gi as u32, esc));
                         if best.len() >= 2 * keep_n {
@@ -847,8 +910,6 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
     order.sort_by_key(|&i| key(i));
 
     let total = order.len().max(1);
-    let mut st = State::new(geo.g);
-    let mut reasons: HashMap<u32, UnplacedReason> = HashMap::new();
     let live = |st: &State| -> (usize, f64, f64) {
         let h_vox = if st.placed.is_empty() { 0 } else { geo.origin + st.height() as i64 * geo.k };
         let h_mm = prep.grid.vox_to_mm(h_vox);
@@ -856,43 +917,117 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
         let bv = params.build_volume_mm;
         (st.placed.len(), h_mm, if h_mm > 0.0 { vol / (bv[0] * bv[1] * h_mm) } else { 0.0 })
     };
-    let search_deadline = params.time_budget_s * params.tuning.search_time_share.clamp(0.05, 0.9) as f64;
+    // The improvement search may use its share of the budget. Construction
+    // serves the first objective (place every part), so it may run on to
+    // 85% of the budget, leaving the rest for refinement.
+    let search_deadline = params.time_budget_s * params.tuning.search_time_share.clamp(0.05, 0.85) as f64;
+    let construct_deadline = params.time_budget_s * 0.85;
     let mut stop = StopReason::SinglePass;
     let mut rounds = 0u32;
-
-    // ---- construction ------------------------------------------------------
-    let mut interrupted = false;
     let max_batch = params.tuning.batch_copies.max(1) as usize;
     let part_of = |i: u32| prep.instances[i as usize].0 as usize;
-    let mut n = 0usize;
-    while n < order.len() {
-        if ctl.cancelled() || ctl.elapsed() > search_deadline {
-            interrupted = true;
-            stop = if ctl.cancelled() { StopReason::Cancelled } else { StopReason::TimeBudget };
-            for &rest in &order[n..] {
-                reasons.insert(rest, UnplacedReason::NotAttempted);
+
+    // ---- construction ------------------------------------------------------
+    // Places the instances in the given order on an empty grid. Returns the
+    // state, the reasons for anything unplaced, and whether it was cut off.
+    let construct = |order: &[u32], noise: Option<(u64, f32)>, deadline: f64, report: Option<(f32, f32, &str, u32)>| -> (State, HashMap<u32, UnplacedReason>, bool) {
+        let mut st = State::new(geo.g);
+        let mut reasons: HashMap<u32, UnplacedReason> = HashMap::new();
+        let mut n = 0usize;
+        while n < order.len() {
+            if ctl.cancelled() || ctl.elapsed() > deadline {
+                for &rest in &order[n..] {
+                    reasons.insert(rest, UnplacedReason::NotAttempted);
+                }
+                return (st, reasons, true);
             }
-            break;
+            // a run of copies of the same part
+            let part = part_of(order[n]);
+            let mut end = n + 1;
+            while end < order.len() && end - n < max_batch && part_of(order[end]) == part {
+                end += 1;
+            }
+            let stopper = || ctl.cancelled() || ctl.elapsed() > deadline;
+            let done = place_batch(&mut st, &order[n..end], &cands[part], &ctx, noise, max_batch, &mut reasons, &stopper);
+            if done == 0 && !stopper() {
+                n += 1; // defensive: place_batch always advances unless stopped
+            }
+            n += done;
+            if let Some((f0, f1, msg, round)) = report {
+                let (placed, h, dens) = live(&st);
+                ctl.report(Stage::Pack, f0 + (f1 - f0) * n as f32 / total as f32, msg, placed, h, dens, round);
+            }
         }
-        // a run of copies of the same part
-        let part = part_of(order[n]);
-        let mut end = n + 1;
-        while end < order.len() && end - n < max_batch && part_of(order[end]) == part {
-            end += 1;
-        }
-        let stopper = || ctl.cancelled() || ctl.elapsed() > search_deadline;
-        let done = place_batch(&mut st, &order[n..end], &cands[part], &ctx, None, max_batch, &mut reasons, &stopper);
-        if done == 0 && !stopper() {
-            n += 1; // defensive: place_batch always advances unless stopped
-        }
-        n += done;
-        let (placed, h, dens) = live(&st);
-        ctl.report(Stage::Pack, 0.05 + 0.45 * n as f32 / total as f32, "Placing parts", placed, h, dens, 0);
+        (st, reasons, false)
+    };
+    let (mut st, mut reasons, interrupted) = construct(&order, None, construct_deadline, Some((0.05, 0.5, "Placing parts", 0)));
+    if interrupted {
+        stop = if ctl.cancelled() { StopReason::Cancelled } else { StopReason::TimeBudget };
     }
     rounds += 1;
 
+    // ---- search by restarts ------------------------------------------------------
+    // Rebuild the whole layout with the part order and the scores perturbed,
+    // and keep the result if it is better. Stops when it stalls.
+    if !interrupted && params.tuning.search && params.tuning.restart_search && order.len() > 1 {
+        let mut best = Objective::of(&st, prep);
+        let mut stall = 0u32;
+        let mut round = 0u32;
+        loop {
+            if stall >= params.tuning.stall_rounds {
+                stop = StopReason::Converged;
+                break;
+            }
+            if let Some(max) = params.tuning.max_rounds {
+                if rounds >= max {
+                    stop = StopReason::RoundLimit;
+                    break;
+                }
+            }
+            if ctl.cancelled() {
+                stop = StopReason::Cancelled;
+                break;
+            }
+            if ctl.elapsed() > search_deadline {
+                stop = StopReason::TimeBudget;
+                break;
+            }
+            round += 1;
+            let mut rng = Rng(params.seed ^ (round as u64).wrapping_mul(0xa076_1d64_78bd_642f));
+            // one size factor per part, so copies stay together
+            let factor: Vec<f64> = (0..prep.job.parts.len()).map(|_| 0.45 + 1.1 * rng.unit()).collect();
+            let mut order2 = order.clone();
+            order2.sort_by(|&a, &b| {
+                let ka = |i: u32| {
+                    let (part, copy) = prep.instances[i as usize];
+                    let d = prep.fits[part as usize][0].1;
+                    (-(prep.job.parts[part as usize].priority as i64), -(d[0] as f64 * d[1] as f64 * d[2] as f64) * factor[part as usize], part, copy)
+                };
+                let (x, y) = (ka(a), ka(b));
+                x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).then(x.2.cmp(&y.2)).then(x.3.cmp(&y.3))
+            });
+            let noise = Some((rng.next(), params.tuning.noise));
+            let (st2, reasons2, cut) = construct(&order2, noise, search_deadline, None);
+            if cut {
+                continue; // the loop head records why the search stops
+            }
+            rounds += 1;
+            let obj = Objective::of(&st2, prep);
+            if obj.better_than(&best) {
+                best = obj;
+                st = st2;
+                reasons = reasons2;
+                stall = 0;
+            } else {
+                stall += 1;
+            }
+            let (placed, hmm, dens) = live(&st);
+            ctl.report(Stage::Pack, 0.5 + 0.2 * (stall as f32 / params.tuning.stall_rounds.max(1) as f32), "Trying other part orders", placed, hmm, dens, rounds);
+        }
+    }
+
     // ---- large-neighbourhood search ------------------------------------------
-    if !interrupted && params.tuning.search && order.len() > 1 {
+    if !interrupted && params.tuning.search && !params.tuning.restart_search && order.len() > 1 {
         let mut best = Objective::of(&st, prep);
         let mut stall = 0u32;
         let mut round = 0u32;
@@ -1015,7 +1150,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
         })
         .collect();
     let placements: Vec<Placement> = if params.tuning.refine && !ctl.cancelled() {
-        crate::refine::run(prep, &ctx.geo, items, ctl, params.time_budget_s * 0.8).0
+        crate::refine::run(prep, &ctx.geo, items, ctl, params.time_budget_s * 0.95).0
     } else {
         items.into_iter().map(|i| i.placement).collect()
     };

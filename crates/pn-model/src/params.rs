@@ -75,6 +75,13 @@ pub struct SearchTuning {
     /// Largest number of copies of one part placed from a single evaluation
     /// of the placement maps (1 = evaluate afresh for every copy).
     pub batch_copies: u32,
+    /// Prefer a packing cell size that the gap divides into evenly, so the
+    /// keep-out zone on the packing grid wastes as little as possible.
+    pub gap_aware_cells: bool,
+    /// Search by rebuilding the whole layout with a perturbed part order
+    /// and keeping the best, instead of lifting and re-inserting the top
+    /// parts of one layout.
+    pub restart_search: bool,
 }
 
 impl Default for SearchTuning {
@@ -97,6 +104,8 @@ impl Default for SearchTuning {
             search_time_share: 0.5,
             spectrum_cache_mb: 384,
             batch_copies: 1,
+            gap_aware_cells: false,
+            restart_search: false,
         }
     }
 }
@@ -124,6 +133,8 @@ impl SearchTuning {
             "search_time_share" => self.search_time_share = p(name, value)?,
             "spectrum_cache_mb" => self.spectrum_cache_mb = p(name, value)?,
             "batch_copies" => self.batch_copies = p(name, value)?,
+            "gap_aware_cells" => self.gap_aware_cells = p(name, value)?,
+            "restart_search" => self.restart_search = p(name, value)?,
             _ => return Err(format!("--tune: unknown name '{name}'")),
         }
         Ok(())
