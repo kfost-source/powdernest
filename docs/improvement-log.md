@@ -73,3 +73,93 @@ What the screens say:
 - **Packing-grid resolution is what moves build height**, and a cell size that the gap divides evenly helps small-part jobs for free.
 - **Batch placement** roughly halves time and energy for a height change of about half a percent.
 
+### Held-out evaluations
+
+Each row is the held-out set and the Reference scenario, three runs each, medians (spread in the files under `docs/bench/`). Changes are cumulative from top to bottom unless the row says otherwise. Height in mm, time in s, energy in J. Every run in every row passed the verifier with nothing withdrawn, and the three runs of a scenario always produced the identical layout.
+
+| Row | Configuration | Reference | held-mixed | held-many_small | held-large_with_filler | held-adversarial |
+|---|---|---|---|---|---|---|
+| E0 | first complete version | 88.20 · 91.3 · 5452 | 55.90 · 64.9 · 3907 | 10.10 · 54.5 · 2877 | 20.60 · 5.8 · 326 | 32.20 · 5.2 · 274 |
+| E1 | + iterations 2 and 3 | 88.20 · 91.8 · 5458 | 55.90 · 65.0 · 3921 | 10.10 · 54.9 · 3090 | 20.60 · 5.8 · 334 | 32.20 · 5.1 · 285 |
+| E2 | + batch placement, all parts | 88.05 · 77.5 · 4837 | 56.20 · 65.0 · 3890 | 10.60 · 50.6 · 2821 | 20.60 · 2.6 · 142 | 32.20 · 4.5 · 252 |
+| E3 | + short search | 89.80 · 29.0 · 1752 | 55.80 · 49.6 · 3018 | 10.90 · 3.9 · 217 | 20.60 · 2.2 · 114 | 32.20 · 3.9 · 208 |
+| E4 | + gap-aware cell size | 89.80 · 28.3 · 1730 | 55.80 · 49.5 · 2976 | 10.50 · 2.0 · 91 | 20.60 · 1.2 · 50 | 32.20 · 3.3 · 167 |
+| E5 | + 8 million cells | 83.85 · 43.4 · 2696 | 49.50 · 69.7 · 4330 | 9.00 · 18.7 · 1189 | 20.60 · 7.0 · 415 | 32.20 · 10.2 · 658 |
+| E6 | E5 without batch placement | 80.15 · 74.2 · 4346 | 48.40 · 106.3 · 6615, **209 of 382 placed** | 9.20 · 51.2 · 2946 | 20.60 · 22.1 · 1436 | 32.20 · 14.3 · 928 |
+| E7 | E5 with the long search | 83.85 · 133.1 · 8353 | 49.50 · 69.9 · 4310 | 9.00 · 60.3 · 3420 | 20.60 · 9.4 · 595 | 32.20 · 14.5 · 892 |
+| E9 | E5 with batching limited to small parts | 80.15 · 64.8 · 4264 | 49.20 · 107.2 · 6800, **313 of 382 placed** | 9.00 · 21.7 · 1621 | 20.60 · 8.2 · 591 | 32.20 · 13.7 · 1027 |
+| E10 | E9 + work plan fitted to the budget (**new defaults**) | 80.15 · 67.3 · 5064 | 49.50 · 70.8 · 4436 | 9.00 · 19.2 · 1235 | 20.60 · 7.3 · 434 | 32.20 · 12.9 · 820 |
+
+The Reference energy in row E10 has an unusually wide spread (5017–5956 J) for the same work as row E9 (4113–4289 J, same layout, 2.5 s shorter): something else on the machine was drawing power during that evaluation. The final benchmark re-measures it.
+
+### Iteration 1: thread count (efficiency). No change.
+
+- **Hypothesis.** Using all ten cores is faster than the six performance cores.
+- **Change tried.** `--threads 10` and `--threads 4` against the default of 6.
+- **Result** (tuning set, one run each; wall s / CPU s / J):
+
+| Threads | tune-mixed | tune-many_small | tune-large_with_filler |
+|---|---|---|---|
+| 4 | 62.6 / 195 / 3309 (budget-limited) | 32.8 / 90.5 / 1735 | 9.6 / 26.4 / 456 |
+| 6 (performance cores) | 62.5 / 255 / 3757 (budget-limited) | 29.5 / 100.9 / 1591 | 8.5 / 29.2 / 450 |
+| 10 (all cores) | 62.5 / 354 / 3928 (budget-limited) | 29.4 / 129.9 / 1741 | 8.3 / 37.8 / 494 |
+
+- **Decision.** Keep six threads pinned to the performance cores. Ten threads are no faster (within the 1% spread) and use 29–39% more CPU time and 5–10% more energy; four threads are 11–13% slower. The default is derived at start-up as the number of performance cores, so other CPUs get their own answer. This was measured once per setting, not three times; the CPU-time differences are far outside the spread.
+
+### Iteration 2: single-sweep gap measurement in the verifier (efficiency). Kept, no measurable effect at these sizes.
+
+- **Hypothesis.** Measuring the smallest achieved gap took up to seven sweeps over all near pairs (doubling the radius, then bisecting). One sweep that tests each pair just below the best distance found so far, and bisects only on a hit, should cut the verifier's gap stage.
+- **Result.** Reference, gap stage: 0.50 s before, 0.55 s after, out of a 4.5 s verification. No measurable difference on any benchmark scenario: at these sizes the first sweep already dominated.
+- **Decision.** Kept, on the strength of the Stress scenario where the gap stage is a large share (see below), not of these numbers. The known-answer and brute-force verifier tests pass unchanged.
+
+### Iteration 3: construction may use 85% of the time budget (capability). Kept.
+
+- **Weakness found.** The first version stopped *placing parts* at half the time budget, the same limit as the improvement search. On large jobs this left parts unattempted while refinement and verification needed seconds: in a first screen, 105 parts were left unplaced across eight jobs, and a finer grid left 638.
+- **Change.** The improvement search keeps its share of the budget; construction, which serves the first objective, may run to 85%.
+- **Result.** The same screen with the fix: no unplaced parts. No effect on runs that finish inside the budget (row E1 equals row E0).
+
+### Iteration 4: proximity score for the six most promising orientations only (efficiency). Reverted.
+
+- **Hypothesis.** Computing the collision map for all 24 orientations but the proximity map only for the six that reach lowest saves about a quarter of the FFTs at no cost in quality.
+- **Result** (screen, four seeds): alone, time −12%, energy −16%, height −0.3% and −1.4% (within scatter). Combined with batch placement: time −3%, mixed-job height +2.5%, and three parts left unplaced.
+- **Decision.** Reverted to scoring every orientation. The saving disappears once batching is on, and the combination is worse. The switch remains in the code, off.
+
+### Iteration 5: restart search (capability). Reverted.
+
+- **Hypothesis.** Since build height varies by a few percent with small perturbations, rebuilding the whole layout with a perturbed part order and keeping the best should find lower builds than lifting and re-inserting the top layer.
+- **Result** (screen A): −0.3%, −2.0% and −0.9% height for 3.1× the energy of construction alone. No better than the existing search, at higher cost.
+- **Decision.** Reverted. The code remains, off.
+
+### Iteration 6: short improvement search (efficiency). Kept; trade-off recorded.
+
+- **Weakness.** The improvement search is where the first version spent most of its energy for almost no height (see the screens).
+- **Change.** Stop after 2 stalled rounds instead of 6, and lift at most 15% of the parts from the top quarter of the build instead of 40% from the top 45%.
+- **Result** (row E3 against row E2). Reference: time −63%, energy −64%, height +2.0%. held-many_small: time −92%, energy −92%, height +2.8%. held-mixed: height −0.7%, energy −22%.
+- **Trade-off and decision.** On its own this trades about 2% of build height on two scenarios for 60–90% of the energy. Under the default objective that alone would not be acceptable, so it was judged in the configuration it ships in: with the finer grid of iteration 8, the long search gives *exactly the same* build height on all five scenarios (row E7 against row E5) for 2–3× the energy. Kept. The search still runs, still explores order and position, and still stops by convergence and says so.
+
+### Iteration 7: batch placement of copies (efficiency). Kept in a restricted form.
+
+- **Hypothesis.** Copies of a part can be placed from one evaluation of the placement maps: take the best candidate sites in turn and re-check each exactly against what has been placed since.
+- **First attempt, reverted.** Keeping the 4,096 best positions per orientation with a removability test on each made the many-small-parts job *slower* (29.5 s → 58.8 s) and no better. The best positions are also neighbouring shifts of one site, so later copies went to poor places: on the Reference scenario it gave 112.5 mm against 88.2 mm.
+- **Second attempt.** Candidates are the best position in each block the size of the part (distinct sites), and removability is tested only when a candidate is taken. Screen A: time −44%, energy −45%, height +0.3 to +0.7%.
+- **Held-out** (row E2 against E1): Reference energy −11%; held-many_small height **+5.0%**. And in the final configuration (row E5 against E6): without batching the Reference job is 4.4% lower, but the dense mixed job places only 209 of 382 parts inside its budget.
+- **Decision.** Batching is needed for jobs with many parts and harmful for jobs shaped by a few large ones, so it is applied by size: only parts whose largest dimension is at most a tenth of the smallest build extent are placed in batches. On the tuning seeds this matched the no-batching height on Reference-sized jobs (78.38 mm) for 24% less energy.
+
+### Iteration 8: gap-aware cell size (capability). Kept.
+
+- **Hypothesis.** On the packing grid the keep-out radius is the gap rounded up to whole cells. A cell size the gap divides evenly wastes nothing.
+- **Change.** Among cell sizes up to 30% coarser than the budget allows, take the one with the smallest overshoot.
+- **Result.** Screen A: small-part jobs −5.6% height, 9% less time. Row E4 against E3: held-many_small −3.7% height and half the time; nothing worse.
+
+### Iteration 9: 8 million packing cells instead of 4 million (capability). Kept.
+
+- **Hypothesis.** The energy freed by iterations 6 and 7 buys more build height as grid resolution than it did as search.
+- **Result** (row E5 against E4). Reference −6.6% height, held-mixed −11.3%, held-many_small −14.3%. Time and energy rise, but stay below the first version on the Reference scenario. On the two scenarios whose height is set by one tall part (large_with_filler, adversarial) the finer grid costs energy and gains nothing.
+- **Decision.** Kept: it is the largest quality gain of the cycle. 12 million cells gave nothing more on the screen and 16 million cost 3× for 3–5%.
+
+### Iteration 10: work plan fitted to the time budget (capability). Kept.
+
+- **Weakness.** With size-limited batching, the dense held-out mixed job no longer finished inside its 120 s budget (row E9: 313 of 382 placed).
+- **Change.** Before starting, estimate the number of placement evaluations from the part list and the cell count, at a fixed nominal speed. If construction would not fit in 60% of the budget, batch every part; if it still would not, halve the cell budget until it does. The plan uses a constant, not a timing, so it is reproducible.
+- **Result** (row E10). held-mixed: 382 of 382 placed at 49.50 mm. Reference keeps the unbatched large parts and its 80.15 mm.
+
