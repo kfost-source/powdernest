@@ -163,3 +163,41 @@ The Reference energy in row E10 has an unusually wide spread (5017–5956 J) for
 - **Change.** Before starting, estimate the number of placement evaluations from the part list and the cell count, at a fixed nominal speed. If construction would not fit in 60% of the budget, batch every part; if it still would not, halve the cell budget until it does. The plan uses a constant, not a timing, so it is reproducible.
 - **Result** (row E10). held-mixed: 382 of 382 placed at 49.50 mm. Reference keeps the unbatched large parts and its 80.15 mm.
 
+### The Stress scenario (300 mm cube, 10 µm voxels, 500 mixed parts)
+
+First run with the defaults of iteration 10, single run:
+
+| | Result | Target |
+|---|---|---|
+| Parts placed | 500 of 500, verifier pass | |
+| Time to a verified layout | 1733 s: pack 326, refine 1152, verify 254 | 1800 s |
+| Peak memory | 6.28 GB | 8 GB |
+| Smallest gap | 20 voxels (0.200 mm), as requested | |
+| Energy | 95.0 kJ | |
+
+Both targets were met, but the profile showed two problems, addressed in iterations 11 and 12.
+
+### Iteration 11: refinement voxelizes a part's surface tiles one at a time and stops at the first blocked tile (efficiency). Kept.
+
+- **Weakness.** In the first Stress run the 10 µm refinement level took 1120 s to lower the build by 0.22 mm (0.1%); the three coarser levels together took 30 s for 4.7 mm. For every part the code voxelized *all* of its downward-facing surface at print resolution before testing any of it, although at the finest level most parts are already in contact and cannot move.
+- **Change.** Tiles are voxelized inside the test loop, and the loop stops as soon as one tile shows the part cannot move.
+- **Result** (Stress, single runs): refinement 1152 s → 17.8 s, with the same final height (208.13 mm) and the same smallest gap (exactly 20 voxels). Reference: unchanged height and gap, refinement 4.6 s → 4.4 s.
+- **Also added: a negligible-gain rule.** Refinement stops before a level whose predicted gain (the previous level's gain scaled by the cell-size ratio) is under 0.2% of the build height, unless the level is cheap. Forced on at Stress it gives 633 s, a build 0.1% taller and a smallest gap of 25 voxels; forced on at Reference it costs 0.25% of height to save 3 s, which is why cheap levels are exempt. With the tile change it no longer triggers on any benchmark scenario; it remains as a guard for very large, flat parts.
+
+### Iteration 12: bounded verifier caches (efficiency: memory). Kept.
+
+- **Weakness.** Peak memory at Stress was 6.3–6.9 GB against a pre-run estimate of 2.4 GB. A five-second memory sampler showed the packer steady at about 1 GB and the **verifier** growing to 7 GB of working set and 8 GB of private memory, at which point Windows was trimming the process: it was leaning on the page file, which the brief forbids. Two verifier structures grew with the surface area of every part at print resolution: a triangle index for every 64-voxel brick, and per-column ray-crossing tables cached per part.
+- **Change.** Triangles are indexed on coarse cells of 4 × 4 × 4 bricks and the triangles of a single brick are filtered from its coarse cell on demand; the crossing tables share one global cap. The verifier's known-answer tests and brute-force cross-checks pass unchanged.
+- **Result** (single runs, same layouts):
+
+| | Before | After |
+|---|---|---|
+| Stress peak memory | 6.88 GB | 1.30 GB |
+| Stress verification time | 308 s | 156 s |
+| Stress total time | 633 s (with the gain rule forced on) | 502 s |
+| Stress energy | 32.6 kJ | 29.2 kJ |
+| Reference peak memory | 1.32 GB | 0.88 GB |
+| Reference verification time | 4.9 s | 9.6 s |
+
+- **Decision.** Kept. It costs about 5 s of verification on the Reference scenario and removes the page-file dependence at Stress. The Stress scenario now takes 502 s and 1.30 GB against targets of 1800 s and 8 GB.
+
