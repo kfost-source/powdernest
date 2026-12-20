@@ -856,9 +856,48 @@ impl Objective {
     }
 }
 
+/// Nominal cost of one placement evaluation (every orientation of one
+/// part), in seconds per packing cell, as measured on the reference
+/// workstation. It is a constant so that the work plan is deterministic.
+const NOMINAL_SECONDS_PER_CELL: f64 = 4.0e-8;
+
+/// Decide, before any work, how many packing cells to use and which parts
+/// to place in batches so that construction fits in about 60% of the time
+/// budget: first batch every part, then halve the cell budget.
+fn plan_work(prep: &Prepared) -> Params {
+    let mut p = prep.params.clone();
+    if !p.tuning.fit_work_to_budget {
+        return p;
+    }
+    let limit = p.time_budget_s * 0.6;
+    let min_extent = *prep.grid.dims.iter().min().unwrap() as f32;
+    let batch = p.tuning.batch_copies.max(1) as f64;
+    let cost = |p: &Params| -> f64 {
+        let geo = choose_geometry(p);
+        let cells = (geo.g[0] * geo.g[1] * geo.g[2]) as f64;
+        let mut evals = 0.0;
+        for (i, part) in prep.job.parts.iter().enumerate() {
+            let Some(f) = prep.fits[i].first() else { continue };
+            let small = (*f.1.iter().max().unwrap() as f32) <= p.tuning.batch_max_size * min_extent;
+            let q = part.quantity as f64;
+            let share = (prep.fits[i].len().min(24) as f64 / 24.0).max(1.0 / 24.0);
+            evals += share * if small { (q / batch).ceil() } else { q };
+        }
+        evals * cells * NOMINAL_SECONDS_PER_CELL
+    };
+    if cost(&p) > limit && p.tuning.batch_max_size < 1.0 {
+        p.tuning.batch_max_size = 1.0;
+    }
+    while cost(&p) > limit && p.tuning.packing_cells_target > 250_000 {
+        p.tuning.packing_cells_target /= 2;
+    }
+    p
+}
+
 pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
     let t_pack = Instant::now();
-    let params = &prep.params;
+    let planned = plan_work(prep);
+    let params = &planned;
     let geo = choose_geometry(params);
     let rule = LinearDiagonalRule { gap_linear: params.gap_linear_voxels as i64, gap_diagonal: params.gap_diagonal_voxels as i64 };
     let elem = rule.coarse_element(geo.k);
@@ -926,6 +965,15 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
     let mut rounds = 0u32;
     let max_batch = params.tuning.batch_copies.max(1) as usize;
     let part_of = |i: u32| prep.instances[i as usize].0 as usize;
+    // Large parts decide the shape of the build, so each copy gets its own
+    // evaluation; small parts are placed several copies at a time.
+    let min_extent = *prep.grid.dims.iter().min().unwrap() as f32;
+    let batch_for: Vec<usize> = (0..prep.job.parts.len())
+        .map(|p| match prep.fits[p].first() {
+            Some(f) if (*f.1.iter().max().unwrap() as f32) <= params.tuning.batch_max_size * min_extent => max_batch,
+            _ => 1,
+        })
+        .collect();
 
     // ---- construction ------------------------------------------------------
     // Places the instances in the given order on an empty grid. Returns the
@@ -944,11 +992,11 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
             // a run of copies of the same part
             let part = part_of(order[n]);
             let mut end = n + 1;
-            while end < order.len() && end - n < max_batch && part_of(order[end]) == part {
+            while end < order.len() && end - n < batch_for[part] && part_of(order[end]) == part {
                 end += 1;
             }
             let stopper = || ctl.cancelled() || ctl.elapsed() > deadline;
-            let done = place_batch(&mut st, &order[n..end], &cands[part], &ctx, noise, max_batch, &mut reasons, &stopper);
+            let done = place_batch(&mut st, &order[n..end], &cands[part], &ctx, noise, batch_for[part], &mut reasons, &stopper);
             if done == 0 && !stopper() {
                 n += 1; // defensive: place_batch always advances unless stopped
             }
@@ -1095,11 +1143,11 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
                 }
                 let part = part_of(list[i]);
                 let mut end = i + 1;
-                while end < list.len() && end - i < max_batch && part_of(list[end]) == part {
+                while end < list.len() && end - i < batch_for[part] && part_of(list[end]) == part {
                     end += 1;
                 }
                 let stopper = || ctl.cancelled() || ctl.elapsed() > search_deadline;
-                let done = place_batch(&mut st, &list[i..end], &cands[part], &ctx, noise, max_batch, &mut reasons, &stopper);
+                let done = place_batch(&mut st, &list[i..end], &cands[part], &ctx, noise, batch_for[part], &mut reasons, &stopper);
                 if done < end - i {
                     aborted = true;
                     break;

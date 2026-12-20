@@ -75,6 +75,10 @@ pub struct SearchTuning {
     /// Largest number of copies of one part placed from a single evaluation
     /// of the placement maps (1 = evaluate afresh for every copy).
     pub batch_copies: u32,
+    /// Only parts whose largest dimension is at most this fraction of the
+    /// smallest build extent are placed in batches; larger parts are always
+    /// evaluated one at a time.
+    pub batch_max_size: f32,
     /// Prefer a packing cell size that the gap divides into evenly, so the
     /// keep-out zone on the packing grid wastes as little as possible.
     pub gap_aware_cells: bool,
@@ -82,13 +86,18 @@ pub struct SearchTuning {
     /// and keeping the best, instead of lifting and re-inserting the top
     /// parts of one layout.
     pub restart_search: bool,
+    /// Fit the work to the time budget before starting: if the planned
+    /// number of placement evaluations would not fit, batch every part,
+    /// then coarsen the packing grid. The plan uses a fixed nominal speed,
+    /// not a measurement, so it is the same on every run.
+    pub fit_work_to_budget: bool,
 }
 
 impl Default for SearchTuning {
     fn default() -> Self {
         SearchTuning {
-            packing_cells_target: 4_000_000,
-            stall_rounds: 6,
+            packing_cells_target: 8_000_000,
+            stall_rounds: 2,
             max_rounds: None,
             refine: true,
             search: true,
@@ -98,14 +107,16 @@ impl Default for SearchTuning {
             candidates: 24,
             proximity_orientations: 0,
             lift_band_min: 0.08,
-            lift_band_max: 0.45,
-            lift_limit: 0.4,
+            lift_band_max: 0.25,
+            lift_limit: 0.15,
             noise: 0.35,
             search_time_share: 0.5,
             spectrum_cache_mb: 384,
-            batch_copies: 1,
-            gap_aware_cells: false,
+            batch_copies: 8,
+            batch_max_size: 0.1,
+            gap_aware_cells: true,
             restart_search: false,
+            fit_work_to_budget: true,
         }
     }
 }
@@ -133,8 +144,10 @@ impl SearchTuning {
             "search_time_share" => self.search_time_share = p(name, value)?,
             "spectrum_cache_mb" => self.spectrum_cache_mb = p(name, value)?,
             "batch_copies" => self.batch_copies = p(name, value)?,
+            "batch_max_size" => self.batch_max_size = p(name, value)?,
             "gap_aware_cells" => self.gap_aware_cells = p(name, value)?,
             "restart_search" => self.restart_search = p(name, value)?,
+            "fit_work_to_budget" => self.fit_work_to_budget = p(name, value)?,
             _ => return Err(format!("--tune: unknown name '{name}'")),
         }
         Ok(())
