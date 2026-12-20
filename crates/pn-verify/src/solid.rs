@@ -26,6 +26,14 @@ const WORDS: usize = 4096;
 /// Global count of cached bit bricks and its limit (32 KiB each).
 static CACHED_BRICKS: AtomicUsize = AtomicUsize::new(0);
 static BRICK_LIMIT: AtomicUsize = AtomicUsize::new(8192);
+/// Global count of cached column-crossing tables (up to ~0.3 MiB each).
+static CACHED_COLS: AtomicUsize = AtomicUsize::new(0);
+const COLS_LIMIT: usize = 768;
+/// Triangles are binned on coarse cells of this many bricks per edge; the
+/// triangles of a single brick are found from its coarse cell on demand.
+/// (Binning every brick of every part at print resolution cost gigabytes on
+/// the Stress scenario.)
+const CB: i64 = 4;
 
 /// Set the brick cache budget in MiB (shared by all shapes).
 pub fn set_brick_cache_mb(mb: usize) {
@@ -198,6 +206,9 @@ pub struct Level {
     pub cell: i64,
     pub dims: [i64; 3],
     bd: [i64; 3],
+    /// Coarse-cell grid dimensions.
+    cd: [i64; 3],
+    /// Coarse cell -> triangles that intersect its open box.
     bins: HashMap<u64, Vec<u32>>,
     xy: HashMap<u64, Vec<u32>>,
     bricks: Mutex<HashMap<u64, Arc<Brick>>>,
@@ -226,8 +237,10 @@ impl Level {
         let mut bins: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut xy: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut stack: Vec<([i64; 3], i64)> = Vec::new();
+        // coarse-cell grid for triangle binning
+        let cd = [(bd[0] + CB - 1) / CB, (bd[1] + CB - 1) / CB, (bd[2] + CB - 1) / CB];
         let mut root = 1i64;
-        while root < bd[0].max(bd[1]).max(bd[2]) {
+        while root < cd[0].max(cd[1]).max(cd[2]) {
             root *= 2;
         }
         for ti in 0..solid.t.len() as u32 {
@@ -254,15 +267,17 @@ impl Level {
                     }
                 }
             }
-            // Bricks whose open box the triangle intersects.
+            // Coarse cells (CB bricks per edge) whose open box the triangle
+            // intersects.
+            let cs = bs * CB;
             let mut r0 = [0i64; 3];
             let mut r1 = [0i64; 3];
             let mut count: i64 = 1;
             let mut empty = false;
             for a in 0..3 {
-                let (f, l) = open_range(lo[a], hi[a], bs);
+                let (f, l) = open_range(lo[a], hi[a], cs);
                 r0[a] = f.max(0);
-                r1[a] = l.min(bd[a] - 1);
+                r1[a] = l.min(cd[a] - 1);
                 if r1[a] < r0[a] {
                     empty = true;
                 }
@@ -272,11 +287,11 @@ impl Level {
                 continue;
             }
             if count <= 64 {
-                for bz in r0[2]..=r1[2] {
-                    for by in r0[1]..=r1[1] {
-                        for bx in r0[0]..=r1[0] {
-                            if tri_open_box(&tri, [bx * bs, by * bs, bz * bs], bs) {
-                                bins.entry(((bz * bd[1] + by) * bd[0] + bx) as u64).or_default().push(ti);
+                for cz in r0[2]..=r1[2] {
+                    for cy in r0[1]..=r1[1] {
+                        for cx in r0[0]..=r1[0] {
+                            if tri_open_box(&tri, [cx * cs, cy * cs, cz * cs], cs) {
+                                bins.entry(((cz * cd[1] + cy) * cd[0] + cx) as u64).or_default().push(ti);
                             }
                         }
                     }
@@ -288,11 +303,11 @@ impl Level {
                     if (0..3).any(|a| o[a] > r1[a] || o[a] + size - 1 < r0[a]) {
                         continue;
                     }
-                    if !tri_open_box(&tri, [o[0] * bs, o[1] * bs, o[2] * bs], size * bs) {
+                    if !tri_open_box(&tri, [o[0] * cs, o[1] * cs, o[2] * cs], size * cs) {
                         continue;
                     }
                     if size == 1 {
-                        bins.entry(((o[2] * bd[1] + o[1]) * bd[0] + o[0]) as u64).or_default().push(ti);
+                        bins.entry(((o[2] * cd[1] + o[1]) * cd[0] + o[0]) as u64).or_default().push(ti);
                     } else {
                         let h = size / 2;
                         for c in 0..8 {
@@ -302,7 +317,7 @@ impl Level {
                 }
             }
         }
-        Level { m, cell, dims, bd, bins, xy, bricks: Mutex::new(HashMap::new()), cols: Mutex::new(HashMap::new()) }
+        Level { m, cell, dims, bd, cd, bins, xy, bricks: Mutex::new(HashMap::new()), cols: Mutex::new(HashMap::new()) }
     }
 
     fn cols_for(&self, solid: &Solid, bx: i64, by: i64) -> Arc<Cols> {
@@ -312,10 +327,14 @@ impl Level {
         }
         let c = Arc::new(self.build_cols(solid, bx, by));
         let mut map = self.cols.lock().unwrap();
-        if map.len() > 256 {
+        if CACHED_COLS.load(Ordering::Relaxed) >= COLS_LIMIT {
+            let n = map.len();
             map.clear();
+            CACHED_COLS.fetch_sub(n.min(CACHED_COLS.load(Ordering::Relaxed)), Ordering::Relaxed);
         }
-        map.insert(key, c.clone());
+        if map.insert(key, c.clone()).is_none() {
+            CACHED_COLS.fetch_add(1, Ordering::Relaxed);
+        }
         c
     }
 
@@ -420,7 +439,12 @@ impl Level {
     fn make_brick(&self, solid: &Solid, b: [i64; 3], key: u64) -> Brick {
         let cols = self.cols_for(solid, b[0], b[1]);
         let z0 = b[2] * B;
-        let tris = self.bins.get(&key);
+        let _ = key;
+        // The triangles of this brick: those of its coarse cell that
+        // intersect the brick's own open box.
+        let bs = self.cell * B;
+        let ckey = (((b[2] / CB) * self.cd[1] + b[1] / CB) * self.cd[0] + b[0] / CB) as u64;
+        let tris: Option<Vec<u32>> = self.bins.get(&ckey).map(|l| l.iter().copied().filter(|&ti| tri_open_box(&solid.tri(ti), [b[0] * bs, b[1] * bs, b[2] * bs], bs)).collect::<Vec<u32>>()).filter(|v| !v.is_empty());
         if tris.is_none() {
             let w: i32 = cols.col(0).iter().filter(|e| e.0 > z0).map(|e| e.1 as i32).sum();
             return if w != 0 { Brick::Full } else { Brick::Empty };
@@ -458,7 +482,7 @@ impl Level {
         // (a) cells a triangle passes through: octree descent to single cells
         let origin = [b[0] * B, b[1] * B, b[2] * B];
         let mut stack: Vec<([i64; 3], i64)> = Vec::with_capacity(64);
-        for &ti in tris.unwrap() {
+        for &ti in tris.as_ref().unwrap() {
             let tri = solid.tri(ti);
             stack.clear();
             stack.push((origin, B));

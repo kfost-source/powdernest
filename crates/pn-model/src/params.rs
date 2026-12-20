@@ -91,6 +91,11 @@ pub struct SearchTuning {
     /// then coarsen the packing grid. The plan uses a fixed nominal speed,
     /// not a measurement, so it is the same on every run.
     pub fit_work_to_budget: bool,
+    /// Refinement stops before a finer level whose predicted reduction of
+    /// the build height is below this fraction of the build height
+    /// (0 = always refine down to single print voxels). Levels that are
+    /// cheap to run are never skipped.
+    pub refine_min_gain: f32,
 }
 
 impl Default for SearchTuning {
@@ -117,6 +122,7 @@ impl Default for SearchTuning {
             gap_aware_cells: true,
             restart_search: false,
             fit_work_to_budget: true,
+            refine_min_gain: 0.002,
         }
     }
 }
@@ -148,6 +154,7 @@ impl SearchTuning {
             "gap_aware_cells" => self.gap_aware_cells = p(name, value)?,
             "restart_search" => self.restart_search = p(name, value)?,
             "fit_work_to_budget" => self.fit_work_to_budget = p(name, value)?,
+            "refine_min_gain" => self.refine_min_gain = p(name, value)?,
             _ => return Err(format!("--tune: unknown name '{name}'")),
         }
         Ok(())

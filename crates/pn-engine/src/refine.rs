@@ -47,6 +47,8 @@ pub struct RefineStats {
     pub moved_parts: usize,
     pub total_drop_voxels: i64,
     pub stopped_by_time: bool,
+    /// A finer level was skipped because its predicted gain was negligible.
+    pub stopped_by_gain: bool,
 }
 
 struct It {
@@ -70,6 +72,10 @@ pub fn level_chain(k: i64) -> Vec<i64> {
     out
 }
 
+/// Levels whose parts' footprints total fewer cells than this are cheap and
+/// are never skipped by the negligible-gain rule.
+const CHEAP_LEVEL_CELLS: f64 = 5.0e8;
+
 const TILE: i64 = 64;
 /// Largest whole-part grid (cells) voxelized in one piece for skin extraction.
 const WHOLE_LIMIT: i64 = 48_000_000;
@@ -82,7 +88,43 @@ struct SkinTile {
 
 /// Downward-exposed cells (occupied, with an empty cell directly below) of a
 /// part at cell size `m` voxels, split into tiles.
-fn skin_tiles(it: &It, hull: bool, cell_nm: i64, base: &mut Option<(i64, Bits3)>, m: i64) -> Vec<SkinTile> {
+/// The skin tiles of a part: ready-made when the whole part was voxelized
+/// in one piece, or as tile coordinates to be voxelized one at a time when
+/// it is too large for that. Building them lazily keeps refinement's memory
+/// bounded by the thread count, not by the part's surface area.
+enum Tiles {
+    Ready(Vec<SkinTile>),
+    Lazy { coords: Vec<[i64; 3]>, dm: [i64; 3] },
+}
+
+/// Voxelize one tile (given as [tz, ty, tx]) and return its skin, if any.
+fn lazy_tile(it: &It, cell_nm: i64, dm: [i64; 3], t: &[i64; 3]) -> Option<SkinTile> {
+    let o = [t[2] * TILE, t[1] * TILE, t[0] * TILE];
+    let lower = if o[2] > 0 { 1 } else { 0 };
+    let d = [(dm[0] - o[0]).min(TILE) as usize, (dm[1] - o[1]).min(TILE) as usize, ((dm[2] - o[2]).min(TILE) + lower) as usize];
+    let w = it.solid.voxelize(cell_nm, [o[0], o[1], o[2] - lower], d);
+    if !w.any() {
+        return None;
+    }
+    let dd = [w.dims[0], w.dims[1], w.dims[2] - lower as usize];
+    let mut skin = Bits3::new(dd);
+    let mut any = false;
+    for z in 0..dd[2] {
+        for y in 0..dd[1] {
+            let a = w.row(y, z + lower as usize);
+            let s = skin.row(y, z);
+            for i in 0..w.wpr {
+                let below = if z + lower as usize == 0 { 0 } else { w.d[w.row(y, z + lower as usize - 1) + i] };
+                let v = w.d[a + i] & !below;
+                skin.d[s + i] = v;
+                any |= v != 0;
+            }
+        }
+    }
+    any.then_some(SkinTile { o, skin })
+}
+
+fn skin_tiles(it: &It, hull: bool, cell_nm: i64, base: &mut Option<(i64, Bits3)>, m: i64) -> Tiles {
     let dm = it.solid.dims(cell_nm);
     let mut out = Vec::new();
     let mut push_from = |w: &Bits3, o: [i64; 3], lower: i64| {
@@ -127,12 +169,12 @@ fn skin_tiles(it: &It, hull: bool, cell_nm: i64, base: &mut Option<(i64, Bits3)>
             }
             tz += TILE;
         }
-        return out;
+        return Tiles::Ready(out);
     }
     if hull {
         // Hull grids this large are not refined further (the option is
         // rare and the hull has no surface triangles to guide the search).
-        return out;
+        return Tiles::Ready(out);
     }
     // Large grid: only tiles that can hold downward-facing surface, found
     // from a coarser voxelization of the downward-facing triangles.
@@ -164,41 +206,7 @@ fn skin_tiles(it: &It, hull: bool, cell_nm: i64, base: &mut Option<(i64, Bits3)>
             }
         }
     });
-    let tiles: Vec<[i64; 3]> = tiles.into_iter().collect();
-    let made: Vec<Option<SkinTile>> = tiles
-        .par_iter()
-        .map(|t| {
-            let o = [t[2] * TILE, t[1] * TILE, t[0] * TILE];
-            let lower = if o[2] > 0 { 1 } else { 0 };
-            let d = [(dm[0] - o[0]).min(TILE) as usize, (dm[1] - o[1]).min(TILE) as usize, ((dm[2] - o[2]).min(TILE) + lower) as usize];
-            let w = it.solid.voxelize(cell_nm, [o[0], o[1], o[2] - lower], d);
-            if !w.any() {
-                return None;
-            }
-            let mut one = Vec::new();
-            let dd = [w.dims[0], w.dims[1], w.dims[2] - lower as usize];
-            let mut skin = Bits3::new(dd);
-            let mut any = false;
-            for z in 0..dd[2] {
-                for y in 0..dd[1] {
-                    let a = w.row(y, z + lower as usize);
-                    let s = skin.row(y, z);
-                    for i in 0..w.wpr {
-                        let below = if z + lower as usize == 0 { 0 } else { w.d[w.row(y, z + lower as usize - 1) + i] };
-                        let v = w.d[a + i] & !below;
-                        skin.d[s + i] = v;
-                        any |= v != 0;
-                    }
-                }
-            }
-            if any {
-                one.push(SkinTile { o, skin });
-            }
-            one.pop()
-        })
-        .collect();
-    out.extend(made.into_iter().flatten());
-    out
+    Tiles::Lazy { coords: tiles.into_iter().collect(), dm }
 }
 
 fn dilate_elem(b: &Bits3, elem: &CoarseElement) -> Bits3 {
@@ -237,7 +245,23 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
     let mut moved = vec![false; n];
     let mut parent = geo.k;
     let start = ctl.elapsed();
+    let top = |its: &[It]| its.iter().map(|i| i.t[2] + i.dims[2]).max().unwrap_or(0);
+    // (cell size, build height gained) of the last completed level
+    let mut last_gain: Option<(i64, i64)> = None;
     'levels: for (li, &m) in chain.iter().enumerate() {
+        // The slack a level can recover shrinks in proportion to its cell
+        // size. Stop when the next level's predicted gain is negligible.
+        // A level's work grows with the parts' footprints measured in its
+        // cells; cheap levels always run.
+        let footprint_cells: f64 = its.iter().map(|i| (i.dims[0] / m + 1) as f64 * (i.dims[1] / m + 1) as f64).sum();
+        if let Some((m_last, gain)) = last_gain {
+            let predicted = gain as f64 * m as f64 / m_last as f64;
+            if footprint_cells > CHEAP_LEVEL_CELLS && gain > 0 && predicted < params.tuning.refine_min_gain as f64 * top(&its).max(1) as f64 {
+                stats.stopped_by_gain = true;
+                break;
+            }
+        }
+        let height_before = top(&its);
         let cell_nm = m * v;
         let elem = rule.coarse_element(m);
         let r = elem.reach();
@@ -256,7 +280,7 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
             if its[ai].esc != 0 {
                 continue;
             }
-            let mut tiles: Option<Vec<SkinTile>> = None;
+            let mut tiles: Option<Tiles> = None;
             // Repeat while the part falls freely through the whole range.
             for _ in 0..64 {
                 let a = &its[ai];
@@ -314,7 +338,7 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
                     let bound = AtomicI64::new(jmax);
                     let its_ref = &its;
                     let elem_ref = &elem;
-                    tiles.as_ref().unwrap().par_iter().for_each(|tile| {
+                    let test_tile = |tile: &SkinTile| {
                         let j_now = bound.load(Ordering::Relaxed);
                         if j_now <= 0 {
                             return;
@@ -356,7 +380,17 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
                             }
                         }
                         bound.fetch_min(limit, Ordering::Relaxed);
-                    });
+                    };
+                    match tiles.as_ref().unwrap() {
+                        Tiles::Ready(v) => v.par_iter().for_each(|t| test_tile(t)),
+                        Tiles::Lazy { coords, dm } => coords.par_iter().for_each(|t| {
+                            if bound.load(Ordering::Relaxed) > 0 {
+                                if let Some(tile) = lazy_tile(a, cell_nm, *dm, t) {
+                                    test_tile(&tile);
+                                }
+                            }
+                        }),
+                    }
                     bound.load(Ordering::Relaxed)
                 };
                 if slide <= 0 {
@@ -376,6 +410,7 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
             }
         }
         stats.finest_level_voxels = m;
+        last_gain = Some((m, height_before - top(&its)));
         parent = m;
     }
     let _ = start;
