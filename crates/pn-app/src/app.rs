@@ -59,6 +59,9 @@ pub struct App {
     pub exported: Option<String>,
     pub last_dir: Option<String>,
     pub walk: Option<Walk>,
+    /// `--demo`: generate a random job and nest it once at start-up.
+    pub auto_nest: bool,
+    shown_volume: [f32; 3],
     saved_sig: String,
 }
 
@@ -166,7 +169,7 @@ fn kv(ui: &mut egui::Ui, k: &str, v: impl Into<String>) {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, walkthrough: Option<PathBuf>) -> App {
+    pub fn new(cc: &eframe::CreationContext<'_>, walkthrough: Option<PathBuf>, demo: bool) -> App {
         let profile = PrinterProfile::builtin();
         let settings = if walkthrough.is_some() { Settings::default() } else { store::load() };
         let mut params = Params::from_profile(&profile);
@@ -207,6 +210,8 @@ impl App {
             exported: None,
             last_dir: settings.last_dir,
             walk: walkthrough.map(Walk::new),
+            auto_nest: demo,
+            shown_volume: [0.0; 3],
             saved_sig: String::new(),
         }
     }
@@ -318,6 +323,10 @@ impl App {
                         self.notice(Level::Warn, format!("A generated part was rejected by import: {n}"));
                     }
                     self.job.parts.extend(job.parts);
+                    if self.auto_nest {
+                        self.auto_nest = false;
+                        self.start_nest();
+                    }
                 }
                 Msg::SelfTest(rep) => {
                     self.busy_other = None;
@@ -413,6 +422,8 @@ impl App {
                 ui.label(dim("Priority"));
             });
             egui::ScrollArea::vertical().id_salt("parts").max_height(236.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().interact_size.y = 22.0;
                 for (i, p) in self.job.parts.iter_mut().enumerate() {
                     let e = p.mesh.extent();
                     let size = format!("{:.1} × {:.1} × {:.1} mm", e[0] as f64 / 1e6, e[1] as f64 / 1e6, e[2] as f64 / 1e6);
@@ -421,13 +432,13 @@ impl App {
                         None => format!("{}\n{}", p.name, size),
                     };
                     ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(egui::vec2(name_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(name_w, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.set_min_width(name_w);
                             ui.set_max_width(name_w);
                             ui.add(egui::Label::new(p.name.as_str()).truncate()).on_hover_text(tip);
                         });
-                        ui.add_enabled_ui(!busy, |ui| ui.add_sized([54.0, 24.0], egui::DragValue::new(&mut p.quantity).range(1..=9999).speed(0.1))).inner.on_hover_text("Number of copies to nest");
-                        ui.add_enabled_ui(!busy, |ui| ui.add_sized([50.0, 24.0], egui::DragValue::new(&mut p.priority).range(-99..=99).speed(0.05))).inner.on_hover_text("Higher priority parts are placed first when not everything fits");
+                        ui.add_enabled_ui(!busy, |ui| ui.add_sized([54.0, 22.0], egui::DragValue::new(&mut p.quantity).range(1..=9999).speed(0.1))).inner.on_hover_text("Number of copies to nest");
+                        ui.add_enabled_ui(!busy, |ui| ui.add_sized([50.0, 22.0], egui::DragValue::new(&mut p.priority).range(-99..=99).speed(0.05))).inner.on_hover_text("Higher priority parts are placed first when not everything fits");
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), if busy { egui::Sense::hover() } else { egui::Sense::click() });
                         paint_icon(ui.painter(), rect.shrink(5.0), Icon::Cross, if resp.hovered() { TEXT } else { TEXT_DIM });
                         if resp.on_hover_text("Remove this part").clicked() {
@@ -905,6 +916,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain();
+        if self.auto_nest && self.job.parts.is_empty() && self.busy_other.is_none() {
+            self.random.count = 70;
+            self.start_generate();
+        }
         if let Some(mut w) = self.walk.take() {
             w.step(self, &ctx);
             self.walk = Some(w);
@@ -952,10 +967,14 @@ impl eframe::App for App {
             match self.view.as_mut() {
                 Some(view) => {
                     // keep the outline in step with the build volume while there is no layout
+                    // Only when it changes: a setter called every frame would
+                    // keep the window repainting while idle.
                     if self.outcome.is_none() {
                         let b = self.params.build_volume_mm;
-                        if b.iter().all(|e| e.is_finite() && *e > 0.0) {
-                            view.clear_scene_keep_volume([b[0] as f32, b[1] as f32, b[2] as f32]);
+                        let bv = [b[0] as f32, b[1] as f32, b[2] as f32];
+                        if b.iter().all(|e| e.is_finite() && *e > 0.0) && bv != self.shown_volume {
+                            self.shown_volume = bv;
+                            view.clear_scene_keep_volume(bv);
                         }
                     }
                     let r = view.ui(ui);

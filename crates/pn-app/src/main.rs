@@ -11,6 +11,7 @@ mod worker;
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let walkthrough = args.iter().position(|a| a == "--walkthrough").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
+    let demo = args.iter().any(|a| a == "--demo");
     let mut options = pn_view::recommended_native_options();
     options.viewport = options
         .viewport
@@ -22,7 +23,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(app::App::new(cc, walkthrough)))
+            Ok(Box::new(app::App::new(cc, walkthrough, demo)))
         }),
     )
 }
