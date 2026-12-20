@@ -1645,7 +1645,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pn-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "eframe",
  "pn-engine",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "pn-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "pn-engine",
  "pn-gen",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "pn-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "pn-gen",
  "pn-io",
@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "pn-gen"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "pn-model",
  "serde",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "pn-io"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "pn-model",
  "sha2",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "pn-model"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "pn-sys"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "pn-verify"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "pn-model",
  "rayon",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "pn-view"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "eframe",
