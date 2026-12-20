@@ -69,7 +69,7 @@ A layout is only reported once the independent verifier has passed it:
 | `crates/pn-app` | `PowderNest.exe` |
 | `profiles/default.json` | The default printer profile (voxel range, build volume) |
 | `installer/powdernest.iss` | Inno Setup script |
-| `docs/` | Design note, decisions log, improvement log, benchmark reports |
+| `docs/` | Final summary, design note, decisions log, improvement log, benchmark report, usability review |
 
 The engine is a library (`pn_engine::nest`) with no dependency on the interface and no knowledge of any machine. A different printer is a different profile file.
 
@@ -104,4 +104,13 @@ The suite covers known-answer spacing and removability cases, brute-force cross-
 
 ### Reading order
 
-Start with `docs/design-note.md`, then `docs/decisions.md`. `docs/improvement-log.md` records every measured change, including the ones that were reverted.
+| Document | What it holds |
+|---|---|
+| `docs/final-summary.md` | What works, what was measured, what falls short, what to do next |
+| `docs/design-note.md` | The approved design, with an addendum on what was built differently |
+| `docs/decisions.md` | Every decision, who made it and why |
+| `docs/improvement-log.md` | Every measured change after the first complete version, including the reverted ones, and the before-and-after table |
+| `docs/benchmark-report.md` | The final benchmark, run from the installed package |
+| `docs/usability-review.md` | The interface walkthrough, with screenshots in `docs/screenshots/` |
+
+Start with the final summary, then the design note.
