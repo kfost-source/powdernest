@@ -201,3 +201,45 @@ Both targets were met, but the profile showed two problems, addressed in iterati
 
 - **Decision.** Kept. It costs about 5 s of verification on the Reference scenario and removes the page-file dependence at Stress. The Stress scenario now takes 502 s and 1.30 GB against targets of 1800 s and 8 GB.
 
+### Iterations 13 to 15: three further candidates, none kept
+
+Each was evaluated on the held-out set and the Reference scenario, three runs each, against row E11 (the defaults after iteration 12). Height in mm, time in s, energy in J.
+
+| Row | Configuration | Reference | held-mixed | held-many_small | held-large_with_filler | held-adversarial |
+|---|---|---|---|---|---|---|
+| E11 | defaults after iteration 12 | 80.15 · 64.4 · 3727 | 49.50 · 69.3 · 4035 | 9.00 · 18.4 · 1024 | 20.60 · 7.0 · 390 | 32.20 · 12.6 · 751 |
+| E12 | iteration 13: 12 million cells | 80.15 · 91.0 · 5220 | 49.50 · 69.1 · 3941 | 9.00 · 18.3 · 974 | 20.60 · 7.0 · 396 | 32.20 · 12.4 · 730 |
+| E13 | iteration 14: batches of 16 copies | 80.15 · 64.6 · 3628 | 49.50 · 69.9 · 3899 | 9.00 · 18.4 · 1017 | 20.60 · 6.6 · 369 | 32.20 · 12.5 · 750 |
+| E14 | iteration 15: height weight 40 (from 12) | 83.00 · 64.7 · 3605 | 49.50 · 69.5 · 3920 | 8.80 · 27.6 · 1558 | 20.60 · 7.0 · 388 | 32.20 · 12.5 · 744 |
+
+- **Iteration 13, 12 million cells.** Hypothesis: more resolution still pays. Result: identical build heights everywhere; Reference takes 41% longer and 40% more energy. Reverted.
+- **Iteration 14, batches of 16.** Hypothesis: larger batches save more evaluations. Result: identical build heights; time and energy within the run-to-run spread. Reverted (no gain).
+- **Iteration 15, stronger height weight.** Hypothesis: a stronger pull toward the floor lowers builds. Result: held-many_small 2.2% lower but 50% slower; Reference 3.6% *higher*. Reverted.
+
+### Stopping
+
+Iterations 13, 14 and 15 each gained less than 2% on the headline quality and efficiency metrics on the held-out set, and iteration 15 is also the limit of fifteen. The cycle stops here.
+
+## Before and after
+
+First complete version (`baseline-v0`) against the final defaults, held-out set and Reference scenario, three runs each, medians. Every run passed the verifier with nothing withdrawn. Energy is measured (CPU package counter plus sampled GPU power, whole machine).
+
+| Scenario | Parts placed | Build height mm | Time s | Peak memory GB | Energy J |
+|---|---|---|---|---|---|
+| **Reference** | 200/200 → 200/200 | 88.20 → **80.15** (−9.1%) | 91.3 → **64.4** (−29%) | 1.43 → **0.88** | 5452 → **3727** (−32%) |
+| held-mixed | 382/382 → 382/382 | 55.90 → **49.50** (−11.4%) | 64.9 → 69.3 (+7%) | 0.72 → 1.15 | 3907 → 4035 (+3%) |
+| held-many_small | 300/300 → 300/300 | 10.10 → **9.00** (−10.9%) | 54.5 → **18.4** (−66%) | 0.52 → 0.73 | 2877 → **1024** (−64%) |
+| held-large_with_filler | 150/150 → 150/150 | 20.60 → 20.60 | 5.8 → 7.0 (+21%) | 0.56 → 0.91 | 326 → 390 (+20%) |
+| held-adversarial | 32/32 → 32/32 | 32.20 → 32.20 | 5.2 → 12.6 (+142%) | 0.54 → 0.99 | 274 → 751 (+174%) |
+
+Headline: energy per verified layout on the Reference scenario fell by 32% while the layout got 9.1% lower.
+
+What got worse, plainly: on the two held-out scenarios whose build height is fixed by one tall part (large_with_filler and adversarial), the finer packing grid costs 20% and 174% more energy for no gain in height. In absolute terms these are 64 J and 477 J, and both runs still finish in 7 and 13 seconds. The engine cannot tell in advance that a job's height is already decided, so it pays for resolution it does not need there. Peak memory is higher on the small scenarios for the same reason (a finer grid), and lower on the large ones because the verifier's caches are now bounded.
+
+The Stress scenario has no first-version measurement under the same conditions (the first version was never run on it). Its first run in this cycle took 1733 s and 6.28 GB; it now takes 502 s and 1.30 GB (single runs), against targets of 1800 s and 8 GB.
+
+## What the three tracks covered
+
+- **Capability.** Build height (iterations 7 to 10), parts placed inside the time budget (3 and 10), and failure hunting: the importer is fuzzed in its test suite (300 mutated files per format on every run; a 250,000-file soak found no crash), the pipeline tests sweep 10 µm and 100 µm voxels, tiny and oblong volumes, zero and 60-voxel gaps, all four presets including adversarial, and both rotation sets. Every failure found during the work became a regression test or a logged fix: the overlap on cell-aligned faces, parts left unplaced in removable-only pockets, and construction cut off at half the budget.
+- **Efficiency.** Thread count (1), the search's stopping rule (6), batching (7), refinement (11), memory (12). The search stops by convergence and says so; nothing in the engine or the application polls or spins.
+- **Usability.** See `docs/usability-review.md`.
