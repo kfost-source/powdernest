@@ -28,13 +28,25 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item $installer (Join-Path $stage $installerName)
 [IO.File]::WriteAllText((Join-Path $stage 'README.md'), $readme, (New-Object Text.UTF8Encoding($false)))
+# A zip stores each file's timestamp. Give the README the installer's, so that packing the
+# same installer again produces the same zip, byte for byte, and its checksum stays valid.
+$stamp = (Get-Item $installer).LastWriteTimeUtc
+Get-ChildItem $stage | ForEach-Object { $_.LastWriteTimeUtc = $stamp }
 
 $zip = Join-Path $dist "PowderNest-$version-windows-x64.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
 Remove-Item -Recurse -Force $stage
 
+$zipName = "PowderNest-$version-windows-x64.zip"
 $zbytes = (Get-Item $zip).Length
-Write-Host "Zip:     dist\PowderNest-$version-windows-x64.zip"
-Write-Host ("Size:    {0} MB ({1} bytes)" -f ($zbytes / 1MB).ToString('0.0', $inv), $zbytes.ToString('N0', $inv))
-Write-Host "SHA-256: $((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())"
+$zsha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+
+# Checksums of both downloads, in the format `sha256sum -c` reads.
+$sums = "$zsha *$zipName`n$sha *$installerName`n"
+[IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS'), $sums, (New-Object Text.ASCIIEncoding))
+
+Write-Host "Zip:       dist\$zipName"
+Write-Host ("Size:      {0} MB ({1} bytes)" -f ($zbytes / 1MB).ToString('0.0', $inv), $zbytes.ToString('N0', $inv))
+Write-Host "SHA-256:   $zsha"
+Write-Host "Checksums: dist\SHA256SUMS"

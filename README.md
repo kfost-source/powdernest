@@ -6,6 +6,25 @@ Parts float in the powder: there are no supports, no plate anchoring and no over
 
 ## For users
 
+### Download and verify
+
+Version 1.0.0 is published as two files. You only need one of them.
+
+| File | What it is | Size in bytes | SHA-256 |
+|---|---|---|---|
+| `PowderNest-1.0.0-windows-x64.zip` | The installer plus a short `README.md` (what the application does, system requirements, install steps) | 7,437,213 | `78191228ce1f3d77d64ecd06290786be95c96eecb65762c440a855f67d37b6be` |
+| `PowderNest-Setup-1.0.0.exe` | The installer on its own | 7,994,612 | `038bd98ac3b23241c00a5053d666dec9dd2c2344b285db89d43aa8db4cd23dc3` |
+
+The same checksums are in the file [`SHA256SUMS`](SHA256SUMS) at the top of this repository. To check a download in PowerShell, run this in the folder it was saved to and compare the result with the table:
+
+```powershell
+Get-FileHash .\PowderNest-1.0.0-windows-x64.zip -Algorithm SHA256
+```
+
+With Git Bash or on Linux, put `SHA256SUMS` next to the downloads and run `sha256sum -c SHA256SUMS`.
+
+These values identify the published 1.0.0 files. An installer you build yourself from this source works the same but has a different checksum.
+
 ### Install
 
 Run `PowderNest-Setup-<version>.exe`. It installs for the current user only, needs no administrator rights and no network, and adds a Start menu entry. Windows will warn that the publisher is unknown because the installer is not code-signed; choose **More info**, then **Run anyway**.
@@ -103,6 +122,8 @@ powershell -ExecutionPolicy Bypass -File tools\make-zip.ps1
 ```
 
 The README text is in `installer/README-download.md`.
+
+The script also writes `dist\SHA256SUMS` with the checksums of the zip and the installer. Packing the same installer again gives the same zip, byte for byte. When a new version is published, copy that file over `SHA256SUMS` at the top of the repository and update the table under **Download and verify**.
 
 ### Tests
 
