@@ -8,7 +8,7 @@ Parts float in the powder: there are no supports, no plate anchoring and no over
 
 ### Download and verify
 
-Version 1.0.0 is published as two files. You only need one of them.
+Version 1.0.0 is published as two files on the [v1.0.0 release page](https://github.com/kfost-source/powdernest/releases/tag/v1.0.0). You only need one of them.
 
 | File | What it is | Size in bytes | SHA-256 |
 |---|---|---|---|
