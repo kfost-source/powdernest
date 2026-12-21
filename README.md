@@ -94,6 +94,16 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 It runs the test suite, builds both programs in release mode and writes `dist\PowderNest-Setup-<version>.exe`, printing its size and SHA-256. The version comes from `Cargo.toml` and is stamped into the installer, both programs and every exported manifest. Dependencies are pinned by `Cargo.lock`. The first build downloads the crates; after that it works offline.
 
+### Download zip
+
+After `build.ps1`, this packs the installer and a download README (what the application does, system requirements, install steps, the installer's SHA-256) into `dist\PowderNest-<version>-windows-x64.zip`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\make-zip.ps1
+```
+
+The README text is in `installer/README-download.md`.
+
 ### Tests
 
 ```powershell
