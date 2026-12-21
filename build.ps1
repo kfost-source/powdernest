@@ -69,6 +69,7 @@ Copy-Item (Join-Path $rel 'pnest.exe') $stage
 Copy-Item (Join-Path $root 'profiles\default.json') (Join-Path $stage 'profiles')
 Copy-Item (Join-Path $root 'README.md') (Join-Path $stage 'README.md')
 if (Test-Path (Join-Path $root 'THIRD-PARTY.md')) { Copy-Item (Join-Path $root 'THIRD-PARTY.md') $stage }
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stage 'LICENSE.txt')
 
 & $iscc "/DAppVersion=$version" "/DStage=$stage" "/DOutDir=$dist" '/Qp' (Join-Path $root 'installer\powdernest.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed.' }

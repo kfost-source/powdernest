@@ -2,6 +2,7 @@
 name = "pn-engine"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "PowderNest nesting engine: voxelization, packing, refinement, metrics and export"
 

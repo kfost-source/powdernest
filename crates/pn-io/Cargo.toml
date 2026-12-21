@@ -2,6 +2,7 @@
 name = "pn-io"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "PowderNest mesh import (STL, OBJ, 3MF), repair to the integer lattice, and export (binary STL, 3MF)"
 

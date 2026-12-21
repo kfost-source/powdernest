@@ -2,6 +2,7 @@
 name = "pn-view"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "PowderNest interactive 3D preview: an egui widget that renders placed part meshes in a build volume with wgpu"
 

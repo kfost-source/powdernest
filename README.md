@@ -21,6 +21,12 @@ The same checksums are in the file [`SHA256SUMS`](SHA256SUMS) at the top of this
 Get-FileHash .\PowderNest-1.0.0-windows-x64.zip -Algorithm SHA256
 ```
 
+To download the zip from the command line instead of the browser (this works without signing in only while the repository is public):
+
+```powershell
+curl.exe -L -O https://github.com/kfost-source/powdernest/releases/download/v1.0.0/PowderNest-1.0.0-windows-x64.zip
+```
+
 With Git Bash or on Linux, put `SHA256SUMS` next to the downloads and run `sha256sum -c SHA256SUMS`.
 
 These values identify the published 1.0.0 files. An installer you build yourself from this source works the same but has a different checksum.
@@ -145,3 +151,9 @@ The suite covers known-answer spacing and removability cases, brute-force cross-
 | `docs/usability-review.md` | The interface walkthrough, with screenshots in `docs/screenshots/` |
 
 Start with the final summary, then the design note.
+
+## Licence
+
+PowderNest is released under the MIT licence; see [`LICENSE`](LICENSE). The open-source components it includes, and their licences, are listed in [`THIRD-PARTY.md`](THIRD-PARTY.md).
+
+The published 1.0.0 installer was built before the licence file was added and does not contain it; installers built from this point on include it as `LICENSE.txt`.
