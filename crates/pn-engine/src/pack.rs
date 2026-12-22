@@ -1023,7 +1023,7 @@ fn plan_work(prep: &Prepared) -> Params {
 
 /// Is this a job of many small parts, for which the direct search is used?
 fn use_direct(job: &Job, params: &Params) -> bool {
-    if !params.tuning.local_update || job.instance_count() < 200 {
+    if !params.tuning.local_update || job.instance_count() < params.tuning.local_min_parts as usize {
         return false;
     }
     let grid = params.grid();
@@ -1335,12 +1335,21 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
             let mut aborted = false;
             let list: Vec<u32> = keyed.iter().map(|k| k.2).collect();
             let mut i = 0usize;
+            // Parts the direct search found no place for in this round. It
+            // looks at every position, and re-insertion only fills the grid,
+            // so their other copies need not be tried again.
+            let mut hopeless: HashMap<usize, UnplacedReason> = HashMap::new();
             while i < list.len() {
                 if ctl.cancelled() || ctl.elapsed() > search_deadline {
                     aborted = true;
                     break;
                 }
                 let part = part_of(list[i]);
+                if let Some(reason) = hopeless.get(&part) {
+                    reasons.insert(list[i], *reason);
+                    i += 1;
+                    continue;
+                }
                 let mut end = i + 1;
                 while end < list.len() && end - i < batch_for[part] && part_of(list[end]) == part {
                     end += 1;
@@ -1350,6 +1359,11 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
                 if done < end - i {
                     aborted = true;
                     break;
+                }
+                if direct {
+                    if let Some(reason) = reasons.get(&list[end - 1]) {
+                        hopeless.insert(part, *reason);
+                    }
                 }
                 i = end;
             }
