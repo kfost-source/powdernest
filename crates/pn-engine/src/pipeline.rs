@@ -67,8 +67,8 @@ pub enum StopReason {
     /// The search stopped because further rounds brought no improvement.
     #[serde(rename = "converged")]
     Converged,
-    /// Every part is placed and the build is as low as its tallest part
-    /// allows, so no search can lower it.
+    /// Every part is placed and, on the packing grid, the build is as low
+    /// as its tallest part allows, so no search can lower it.
     #[serde(rename = "height_floor")]
     HeightFloor,
     #[serde(rename = "round_limit")]

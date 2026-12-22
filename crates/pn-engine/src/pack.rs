@@ -906,13 +906,14 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
 }
 
 /// Pack on the grid `params` ask for. With a `goal` (a height no complete
-/// layout can beat) the search ends as soon as every part is placed at or
-/// below it.
+/// layout can beat) the search ends as soon as every part is placed and no
+/// packing cell above it is used.
 pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option<FloorGoal>) -> PackResult {
     let t_pack = Instant::now();
     let geo = choose_geometry(params);
     let rule = LinearDiagonalRule { gap_linear: params.gap_linear_voxels as i64, gap_diagonal: params.gap_diagonal_voxels as i64 };
     let elem = rule.coarse_element(geo.k);
+    let goal_cells = goal.map(|g| ((g.height - geo.origin + geo.k - 1) / geo.k) as usize);
     let only_floor = goal.filter(|g| g.or_nothing).map(|g| g.height - geo.origin);
     ctl.report(Stage::Prepare, 0.02, "Voxelizing parts on the packing grid", 0, 0.0, 0.0, 0);
 
@@ -947,7 +948,7 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
         plans: Mutex::new(HashMap::new()),
         mask_specs: Mutex::new((0, HashMap::new())),
         bufs: Mutex::new(Vec::new()),
-        zcap: only_floor.map_or(geo.g[2], |h| (((h + geo.k - 1) / geo.k) as usize).min(geo.g[2])),
+        zcap: if only_floor.is_some() { goal_cells.unwrap_or(geo.g[2]).min(geo.g[2]) } else { geo.g[2] },
         p_height: params.tuning.height_weight * geo.g[2] as f32,
         w_growth: params.tuning.growth_weight,
         dmax: params.tuning.distance_cap.max(1),
@@ -1037,17 +1038,9 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
     }
     rounds += 1;
 
-    let at_floor = |st: &State| match goal {
-        Some(goal) => {
-            st.placed.len() == order.len()
-                && st.placed.iter().all(|p| {
-                    let fits = &prep.fits[part_of(p.inst)];
-                    let height = fits.iter().find(|o| o.0 == p.cp.rot).map_or(i64::MAX / 2, |o| o.1[2] as i64);
-                    geo.origin + p.q[2] as i64 * geo.k + height <= goal.height
-                })
-        }
-        None => false,
-    };
+    // Every part is placed and the build is no taller, in packing cells,
+    // than the goal: the search has nothing left to lower.
+    let at_floor = |st: &State| goal_cells.is_some_and(|c| st.placed.len() == order.len() && st.height() <= c);
 
     // ---- search by restarts ------------------------------------------------------
     // Rebuild the whole layout with the part order and the scores perturbed,
