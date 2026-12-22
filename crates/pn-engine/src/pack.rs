@@ -1034,8 +1034,51 @@ fn use_direct(job: &Job, params: &Params) -> bool {
     })
 }
 
-fn plan_direct(_job: &Job, params: &Params) -> Params {
-    params.clone()
+/// Nominal cost of the direct search in seconds, like
+/// `NOMINAL_SECONDS_PER_CELL` a constant so that the plan is deterministic:
+/// scanning the grid once per part and orientation, per cell, and placing
+/// one copy, per cell of the space around it.
+const DIRECT_SECONDS_PER_SCANNED_CELL: f64 = 1.0e-11;
+const DIRECT_SECONDS_PER_LOCAL_CELL: f64 = 1.0e-8;
+/// Largest packing grid of the direct search, in cells (about 1 GB).
+const DIRECT_MAX_CELLS: f64 = 1.28e8;
+
+/// The work plan for the direct search: a finer packing grid, as far as the
+/// time budget allows. The distance field keeps its reach in millimetres.
+fn plan_direct(job: &Job, params: &Params) -> Params {
+    let mut p = params.clone();
+    let plain = params.tuning.packing_cells_target;
+    let k_plain = choose_geometry(params).k;
+    let set = |p: &mut Params, target: u64| {
+        p.tuning.packing_cells_target = target;
+        let k = choose_geometry(p).k;
+        p.tuning.distance_cap = ((params.tuning.distance_cap as i64 * k_plain + k / 2) / k).clamp(1, 255) as u8;
+        k
+    };
+    let mut target = ((plain as f64 * params.tuning.local_cells as f64).min(DIRECT_MAX_CELLS) as u64).max(plain);
+    let mut k = set(&mut p, target);
+    if !params.tuning.fit_work_to_budget {
+        return p;
+    }
+    let voxel_nm = params.grid().voxel_nm;
+    let sizes: Vec<([i32; 3], u32)> = job.parts.iter().map(|q| (voxel_dims(rotated_extent(&q.mesh, 0), voxel_nm), q.quantity)).collect();
+    let cost = |p: &Params, k: i64| -> f64 {
+        let g = choose_geometry(p).g;
+        let cells = (g[0] * g[1] * g[2]) as f64;
+        let around = 2.0 * p.tuning.distance_cap as f64;
+        sizes
+            .iter()
+            .map(|(d, n)| {
+                let local: f64 = d.iter().map(|e| *e as f64 / k as f64 + around).product();
+                24.0 * cells * DIRECT_SECONDS_PER_SCANNED_CELL + *n as f64 * local * DIRECT_SECONDS_PER_LOCAL_CELL
+            })
+            .sum()
+    };
+    while cost(&p, k) > params.time_budget_s * 0.6 && target > 250_000 {
+        target /= 2;
+        k = set(&mut p, target);
+    }
+    p
 }
 
 pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {

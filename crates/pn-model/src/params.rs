@@ -105,6 +105,14 @@ pub struct SearchTuning {
     /// the smallest build extent.
     #[serde(default = "default_local_max_size")]
     pub local_max_size: f32,
+    /// With `local_update`, use up to this many times
+    /// `packing_cells_target` cells.
+    #[serde(default = "default_local_cells")]
+    pub local_cells: f32,
+}
+
+fn default_local_cells() -> f32 {
+    16.0
 }
 
 fn default_local_max_size() -> f32 {
@@ -138,6 +146,7 @@ impl Default for SearchTuning {
             refine_min_gain: 0.002,
             local_update: false,
             local_max_size: default_local_max_size(),
+            local_cells: default_local_cells(),
         }
     }
 }
@@ -171,6 +180,7 @@ impl SearchTuning {
             "fit_work_to_budget" => self.fit_work_to_budget = p(name, value)?,
             "refine_min_gain" => self.refine_min_gain = p(name, value)?,
             "local_update" => self.local_update = p(name, value)?,
+            "local_cells" => self.local_cells = p(name, value)?,
             "local_max_size" => self.local_max_size = p(name, value)?,
             _ => return Err(format!("--tune: unknown name '{name}'")),
         }

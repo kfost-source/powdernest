@@ -184,7 +184,8 @@ fn the_fields_after_local_updates_equal_fields_built_afresh() {
         if let Found::At(ci, q, esc) = find_direct(&mut st, &cands, &ctx, None, 9, &mut Vec::new()) {
             st.place(i, &cands[ci], q, esc);
         }
-        let fresh = Fields::build(g, &st.keep, &st.occ, 12, 9);
+        let mut fresh = Fields::build(g, &st.keep, &st.occ, 12, 9);
+        fresh.changes = st.fields.as_ref().unwrap().changes.clone();
         assert!(**st.fields.as_ref().unwrap() == fresh, "after part {i}");
     }
     assert!(st.placed.len() > 6);

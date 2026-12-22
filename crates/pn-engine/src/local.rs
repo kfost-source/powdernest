@@ -29,6 +29,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Longest run level kept: `2^5 = 32` cells. Longer runs use more probes.
 const LEVELS: usize = 6;
+/// Runs summed between two checks of the bound.
+const CHUNK: usize = 8;
+/// Starting sum of a blocked position: above any real sum.
+const BLOCKED: u32 = 1 << 30;
 
 /// One orientation of a part, prepared for direct tests.
 pub struct Shape {
@@ -48,6 +52,8 @@ impl Shape {
     /// part is keep-out, so a free mask cell is farther away than that.
     pub fn new(mask: &Bits3, clear: usize, dmax: u8) -> Shape {
         let d = mask.dims;
+        // `CHUNK` runs must sum to less than 2^16.
+        let longest = (u16::MAX as usize / (CHUNK * dmax.max(1) as usize)).max(1);
         let mut runs: Vec<[u16; 4]> = Vec::new();
         for z in 0..d[2] {
             for y in 0..d[1] {
@@ -58,7 +64,7 @@ impl Shape {
                         continue;
                     }
                     let x0 = x;
-                    while x < d[0] && mask.get(x, y, z) {
+                    while x < d[0] && x - x0 < longest && mask.get(x, y, z) {
                         x += 1;
                     }
                     runs.push([x0 as u16, x as u16, y as u16, z as u16]);
@@ -128,21 +134,30 @@ pub struct Fields {
     /// Level `j` occupies `j * level .. (j + 1) * level`.
     level: usize,
     blocked: Vec<u64>,
+    /// One bit per word of `blocked`: all 64 cells are blocked. Level `j`
+    /// starts at word `j * solid_level`.
+    solid: Vec<u64>,
+    solid_level: usize,
     dist: Vec<u8>,
     /// `pre[row * (g0 + 1) + x]`: sum of `dist` over the cells before `x`,
-    /// modulo 2^16 (a single run never reaches that).
+    /// modulo 2^16 (`CHUNK` runs never reach that). Padded at the end so that
+    /// 64 entries can be read from any position a part can take.
     pre: Vec<u16>,
+    /// The boxes (low corner, high corner) that any change since `build` was
+    /// confined to, one per added part.
+    pub changes: Vec<[[usize; 3]; 2]>,
 }
 
 impl Fields {
     /// Bytes needed per grid cell.
-    pub const BYTES_PER_CELL: f64 = 1.0 + 2.0 + LEVELS as f64 / 8.0 * 1.5;
+    pub const BYTES_PER_CELL: f64 = 1.0 + 2.0 + LEVELS as f64 / 8.0 * 1.55;
 
     /// Fields of the given state. `max_dim`: longest X extent of any mask.
     pub fn build(g: [usize; 3], keep: &[u16], occ: &[u8], dmax: u8, max_dim: usize) -> Fields {
         let stride = (g[0] + max_dim).div_ceil(64) + 1;
         let level = stride * g[1] * g[2];
-        let mut f = Fields { g, dmax, stride, level, blocked: vec![u64::MAX; level * LEVELS], dist: vec![dmax; g[0] * g[1] * g[2]], pre: vec![0; (g[0] + 1) * g[1] * g[2]] };
+        let solid_level = level.div_ceil(64) + 3;
+        let mut f = Fields { g, dmax, stride, level, blocked: vec![u64::MAX; level * LEVELS], solid: vec![u64::MAX; solid_level * LEVELS], solid_level, dist: vec![dmax; g[0] * g[1] * g[2]], pre: vec![0; (g[0] + 1) * g[1] * g[2] + max_dim + 64], changes: Vec::new() };
         for z in 0..g[2] {
             for y in 0..g[1] {
                 let row = z * g[1] + y;
@@ -164,7 +179,8 @@ impl Fields {
         f
     }
 
-    /// Recompute the run levels of one row from its lowest level.
+    /// Recompute the run levels and the all-blocked bits of one row from its
+    /// lowest level.
     fn widen(&mut self, row: usize) {
         for j in 1..LEVELS {
             let s = 1u32 << (j - 1);
@@ -174,6 +190,14 @@ impl Fields {
             for w in 0..self.stride {
                 let next = if w + 1 < self.stride { src[w + 1] } else { u64::MAX };
                 dst[w] = src[w] | src[w] >> s | next << (64 - s);
+            }
+        }
+        for j in 0..LEVELS {
+            let first = row * self.stride;
+            for w in first..first + self.stride {
+                let full = self.blocked[j * self.level + w] == u64::MAX;
+                let s = &mut self.solid[j * self.solid_level + w / 64];
+                *s = *s & !(1 << (w % 64)) | (full as u64) << (w % 64);
             }
         }
     }
@@ -264,6 +288,7 @@ impl Fields {
         let lo = [0, 1, 2].map(|a| p[a].saturating_sub(c));
         let hi = [0, 1, 2].map(|a| (p[a] + mask.dims[a] + c).min(g[a]));
         self.relax(lo, hi);
+        self.changes.push([[0, 1, 2].map(|a| lo[a].min(p[a].saturating_sub(r))), [0, 1, 2].map(|a| hi[a].max((p[a] + mask.dims[a] + r).min(g[a])))]);
     }
 
     /// The best free position of one orientation that `accept` agrees to:
@@ -272,7 +297,8 @@ impl Fields {
     ///
     /// `scan` carries what is known about this orientation from the previous
     /// copy. It stays valid while parts are only added: positions then only
-    /// become blocked, and a position `accept` turned down stays so.
+    /// become blocked, a position `accept` turned down stays so, and
+    /// distances change only inside `changes`.
     pub fn best<A>(&self, sh: &Shape, score: &Score, shared: &AtomicU32, scan: &mut Scan, accept: &dyn Fn([u16; 3]) -> Option<A>) -> Option<(f32, usize, A)> {
         let (g, p) = (self.g, sh.dims);
         if (0..3).any(|a| p[a] > g[a]) || sh.runs.is_empty() {
@@ -312,31 +338,48 @@ impl Fields {
         };
         let mut found: Option<(f32, usize, A)> = None;
         // Look at the free positions of a word; returns those to keep.
-        let mut visit = |at: usize, zt: f32, open: u64, trapped: &mut bool| -> u64 {
+        let mut visit = |at: usize, zt: f32, open: u64, trapped: &mut bool| -> Open {
             let (row, w) = (at / self.stride, at % self.stride);
-            let mut keep = open;
-            let mut left = open;
-            'position: while left != 0 {
-                let bit = left & left.wrapping_neg();
-                left ^= bit;
-                let x = w * 64 + bit.trailing_zeros() as usize;
-                let base = row * (g[0] + 1) + x;
-                let limit = limit();
-                let mut sum = 0u32;
-                for (rs, rest) in runs.chunks(8).zip(sh.rest.chunks(8)) {
-                    if (sum + rest[0]) as f32 * inv + zt > limit {
-                        continue 'position;
-                    }
-                    for &(a, b) in rs {
-                        sum += self.pre[base + b].wrapping_sub(self.pre[base + a]) as u32;
+            let base = row * (g[0] + 1) + w * 64;
+            // Distance sums of all 64 positions at once, a few runs at a
+            // time, until even the lowest free one is out of reach. Blocked
+            // positions start so high that they never count.
+            let mut sums = [0u32; 64];
+            for (i, s) in sums.iter_mut().enumerate() {
+                *s = if open >> i & 1 == 0 { BLOCKED } else { 0 };
+            }
+            let mut least = 0;
+            for (rs, rest) in runs.chunks(CHUNK).zip(sh.rest.chunks(CHUNK)) {
+                if (least + rest[0]) as f32 * inv + zt > limit() {
+                    return Open { at: at as u32, least: least + rest[0], bits: open };
+                }
+                let mut acc = [0u16; 64];
+                for &(a, b) in rs {
+                    let (a, b) = (&self.pre[base + a..][..64], &self.pre[base + b..][..64]);
+                    for i in 0..64 {
+                        acc[i] = acc[i].wrapping_add(b[i].wrapping_sub(a[i]));
                     }
                 }
+                for i in 0..64 {
+                    sums[i] += acc[i] as u32;
+                }
+                least = sums.iter().fold(BLOCKED, |m, s| m.min(*s));
+            }
+            let mut keep = open;
+            let mut left = open;
+            while left != 0 {
+                let i = left.trailing_zeros() as usize;
+                left &= left - 1;
+                let x = w * 64 + i;
                 let gi = row * g[0] + x;
-                let mut s = sum as f32 * inv + zt;
+                let mut s = sums[i] as f32 * inv + zt;
+                if s > limit() {
+                    continue;
+                }
                 if let Some(n) = score.noise {
                     s += n(gi);
                 }
-                if s > limit || found.as_ref().is_some_and(|f| s >= f.0) {
+                if s > limit() || found.as_ref().is_some_and(|f| s >= f.0) {
                     continue;
                 }
                 match accept([x as u16, (row % g[1]) as u16, (row / g[1]) as u16]) {
@@ -348,50 +391,88 @@ impl Fields {
                     }
                     None => {
                         *trapped = true;
-                        keep ^= bit;
+                        keep ^= 1 << i;
                     }
                 }
             }
-            keep
+            Open { at: at as u32, least, bits: keep }
         };
 
         // Layers scanned for an earlier copy: only their open words.
         let per_layer = self.stride * g[1];
+        let news = &self.changes[scan.seen.min(self.changes.len())..];
+        let refresh = |mut o: Open| -> Open {
+            let at = o.at as usize;
+            let (x, y, z) = (at % self.stride * 64, at / self.stride % g[1], at / per_layer);
+            if news.iter().any(|[lo, hi]| x < hi[0] && x + 63 + p[0] > lo[0] && y < hi[1] && y + p[1] > lo[1] && z < hi[2] && z + p[2] > lo[2]) {
+                o.bits = free(at, o.bits);
+                o.least = 0;
+            }
+            o
+        };
         let (mut out, mut i) = (0, 0);
         let mut z_now = usize::MAX;
         let mut zt = Some(0.0);
         while i < scan.open.len() {
-            let (at, bits) = scan.open[i];
-            let z = at as usize / per_layer;
+            let z = scan.open[i].at as usize / per_layer;
             if z != z_now {
                 z_now = z;
                 zt = layer(z);
             }
             let Some(zt) = zt else { break };
+            let mut o = refresh(scan.open[i]);
             i += 1;
-            let open = free(at as usize, bits);
-            if open != 0 {
-                let keep = visit(at as usize, zt, open, &mut scan.trapped);
-                if keep != 0 {
-                    scan.open[out] = (at, keep);
-                    out += 1;
-                }
+            if o.bits != 0 && o.least as f32 * inv + zt <= limit() {
+                o = visit(o.at as usize, zt, o.bits, &mut scan.trapped);
+            }
+            if o.bits != 0 {
+                scan.open[out] = o;
+                out += 1;
             }
         }
+        // Entries past the last layer looked at have not met the changes yet.
+        for o in &mut scan.open[i..] {
+            *o = refresh(*o);
+        }
         scan.open.drain(out..i);
+        scan.seen = self.changes.len();
         // New layers.
         let nx = g[0] - p[0] + 1;
+        // Per probe: its first bit in `solid`, and whether it reads a single
+        // word.
+        let coarse: Vec<(usize, bool)> = sh
+            .probes
+            .iter()
+            .map(|&(j, dx, dy, dz)| (j as usize * self.solid_level * 64 + (dz as usize * g[1] + dy as usize) * self.stride + dx as usize / 64, dx % 64 == 0))
+            .collect();
         while scan.done <= g[2] - p[2] {
             let z = scan.done;
             let Some(zt) = layer(z) else { break };
-            for y in 0..=g[1] - p[1] {
-                for w in 0..nx.div_ceil(64) {
-                    let at = z * per_layer + y * self.stride + w;
+            let end = z * per_layer + (g[1] - p[1] + 1) * self.stride;
+            for first in (z * per_layer..end).step_by(64) {
+                // 64 words at a time: drop those one probe blocks entirely.
+                let mut full = if end - first >= 64 { 0 } else { u64::MAX << (end - first) };
+                for &(o, one) in &coarse {
+                    let read = |i: usize| self.solid[i / 64] >> (i % 64) | (self.solid[i / 64 + 1] << 1) << (63 - i % 64);
+                    let v = read(o + first);
+                    full |= if one { v } else { v & read(o + first + 1) };
+                    if full == u64::MAX {
+                        break;
+                    }
+                }
+                let mut left = !full;
+                while left != 0 {
+                    let at = first + left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    let w = at % self.stride;
+                    if w >= nx.div_ceil(64) {
+                        continue;
+                    }
                     let open = free(at, if nx - w * 64 >= 64 { u64::MAX } else { !(u64::MAX << (nx - w * 64)) });
                     if open != 0 {
-                        let keep = visit(at, zt, open, &mut scan.trapped);
-                        if keep != 0 {
-                            scan.open.push((at as u32, keep));
+                        let o = visit(at, zt, open, &mut scan.trapped);
+                        if o.bits != 0 {
+                            scan.open.push(o);
                         }
                     }
                 }
@@ -402,13 +483,24 @@ impl Fields {
     }
 }
 
+/// 64 positions of one orientation, some of them free.
+#[derive(Clone, Copy)]
+struct Open {
+    at: u32,
+    /// None of the free positions has a lower distance sum than this.
+    least: u32,
+    bits: u64,
+}
+
 /// What the search of one orientation learned that later copies can reuse.
 #[derive(Default)]
 pub struct Scan {
     /// Layers below this one are fully listed in `open`.
     done: usize,
-    /// (word, positions) with free positions, in order.
-    open: Vec<(u32, u64)>,
+    /// Words with free positions, in order.
+    open: Vec<Open>,
+    /// How many of the field's changes this accounts for.
+    seen: usize,
     /// Some free position was turned down. When the search finds nothing,
     /// it has looked at every free position, so this is the final word.
     pub trapped: bool,
