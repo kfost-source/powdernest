@@ -1,20 +1,24 @@
-//! Removability: sequential straight-line disassembly.
+//! Removability: sequential disassembly by straight moves.
 //!
-//! A layout is certified if the parts can be taken out one at a time, each by
-//! a single straight move along +X, -X, +Y, -Y, +Z or -Z to outside the
-//! build, with only the parts still present as obstacles. A part moving
+//! A layout is certified if the parts can be taken out one at a time, with
+//! only the parts still present as obstacles. The first choice is a single
+//! straight move along +X, -X, +Y, -Y, +Z or -Z to outside the build. Only
+//! when no part left in the build has one, `path.rs` looks for a part that
+//! can leave in several straight moves. A part moving
 //! along +Z is blocked by part B exactly when some voxel column holds a voxel
 //! of the part below a voxel of B. If such an order exists no two parts are
 //! linked, because each leaves along a collision-free rigid motion.
 //!
 //! The test is conservative: arrangements that only come apart by rotating a
-//! part, by a multi-step path or by moving several parts together are
-//! rejected. It never accepts a linked arrangement.
+//! part or by moving several parts together are rejected, and so are paths
+//! narrower than `path.rs` can resolve. It never accepts a linked
+//! arrangement.
 //!
 //! The blocking relation is decided exactly at print resolution, but coarse
 //! cells (64 and 8 voxels) are consulted first so that print-resolution
 //! voxels are generated only where two parts interleave.
 
+use crate::path::{Finder, Path};
 use crate::Inst;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -137,9 +141,20 @@ fn below_region(a: &Inst, b: &Inst, axis: usize, lo: [i64; 3], hi: [i64; 3], li:
     false
 }
 
-/// Search for a removal order. Returns the order as (instance index,
-/// direction index into `DIRS`) and the instances that could not be removed.
-pub fn removal_order(insts: &[Inst], cancel: Option<&AtomicBool>) -> (Vec<(usize, usize)>, Vec<usize>) {
+/// One part leaving the build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// Instance index.
+    pub inst: usize,
+    /// Index into `DIRS` of the move that takes it out.
+    pub dir: usize,
+    /// The moves before that one, if it needs several.
+    pub path: Option<Path>,
+}
+
+/// Search for a removal order. Returns the steps in order and the instances
+/// that could not be removed.
+pub fn removal_order(insts: &[Inst], cancel: Option<&AtomicBool>) -> (Vec<Step>, Vec<usize>) {
     let n = insts.len();
     // For each axis, the instances whose perpendicular bounding boxes overlap.
     let mut neigh: Vec<[Vec<u32>; 3]> = (0..n).map(|_| [Vec::new(), Vec::new(), Vec::new()]).collect();
@@ -167,7 +182,8 @@ pub fn removal_order(insts: &[Inst], cancel: Option<&AtomicBool>) -> (Vec<(usize
         v
     };
     let mut present = vec![true; n];
-    let mut order: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut order: Vec<Step> = Vec::with_capacity(n);
+    let mut finder = Finder::default();
     loop {
         if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
             break;
@@ -191,13 +207,19 @@ pub fn removal_order(insts: &[Inst], cancel: Option<&AtomicBool>) -> (Vec<(usize
             })
             .collect();
         if free.is_empty() {
-            break;
+            // No straight way out for anything that is left. Take out one
+            // part by several moves, then try straight lines again.
+            let Some((i, path)) = finder.next(insts, &present, cancel) else { break };
+            present[i] = false;
+            order.push(Step { inst: i, dir: path.exit, path: Some(path) });
+            continue;
         }
         // Every part found free is free with all the others still present,
         // so they can leave in any sequence.
         for &(i, d) in &free {
             present[i] = false;
-            order.push((i, d));
+            finder.gone(i);
+            order.push(Step { inst: i, dir: d, path: None });
         }
     }
     let stuck: Vec<usize> = (0..n).filter(|i| present[*i]).collect();
