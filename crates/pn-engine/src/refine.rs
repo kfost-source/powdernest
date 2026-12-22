@@ -17,6 +17,10 @@
 //! so "no earlier part above me in any shared column" stays true for every
 //! pair; parts that escape sideways are left alone and nothing may slide
 //! into their escape path.
+//!
+//! With `lateral_refine` on, `lateral.rs` also moves parts in any direction,
+//! once, on a coarse level. That can change a part's place in the placement
+//! order; "earlier" above then means that order (`rank`), not the index.
 
 use crate::bits::Bits3;
 use crate::pack::Geometry;

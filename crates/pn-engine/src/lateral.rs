@@ -474,8 +474,8 @@ pub struct Pose {
     pub rot: u16,
     pub vox: [i64; 3],
     pub body: Arc<Body>,
-    /// A sample of the surface cells in a fixed scattered order, so that most blocked
-    /// positions are ruled out by the first few.
+    /// A sample of the surface cells in a fixed scattered order, so that
+    /// most blocked positions are ruled out by the first few.
     pub skin: Vec<[u16; 3]>,
 }
 
