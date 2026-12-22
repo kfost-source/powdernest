@@ -26,7 +26,9 @@ impl Library {
         let c = CString::new(name).ok()?;
         // SAFETY: `c` is a NUL-terminated string that outlives the call.
         let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        (!h.is_null()).then_some(Library(h as usize))
+        // `then`, not `then_some`: a `Library` holding a null handle must never
+        // exist, because dropping it would close that handle.
+        (!h.is_null()).then(|| Library(h as usize))
     }
 
     /// Look up an exported function.

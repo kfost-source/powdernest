@@ -151,6 +151,14 @@ fn default_threads_counts_performance_cores() {
     assert_eq!(default_memory_budget_bytes(&info(1, 1, vec![0], vec![])), 8 << 30);
 }
 
+/// A machine without the NVIDIA driver: a library that is not there is None,
+/// and probing for it does not crash.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_missing_library_is_none() {
+    assert!(crate::imp::Library::system("pn-sys-no-such-library").is_none());
+}
+
 // ---------------------------------------------------------- process stats ---
 
 #[test]
