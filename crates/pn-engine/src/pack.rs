@@ -1038,8 +1038,8 @@ fn use_direct(job: &Job, params: &Params) -> bool {
 /// `NOMINAL_SECONDS_PER_CELL` a constant so that the plan is deterministic:
 /// scanning the grid once per part and orientation, per cell, and placing
 /// one copy, per cell of the space around it.
-const DIRECT_SECONDS_PER_SCANNED_CELL: f64 = 1.0e-11;
-const DIRECT_SECONDS_PER_LOCAL_CELL: f64 = 1.0e-8;
+const DIRECT_SECONDS_PER_SCANNED_CELL: f64 = 1.3e-11;
+const DIRECT_SECONDS_PER_LOCAL_CELL: f64 = 5.0e-9;
 /// Largest packing grid of the direct search, in cells (about 1 GB).
 const DIRECT_MAX_CELLS: f64 = 1.28e8;
 

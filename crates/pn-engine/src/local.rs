@@ -25,6 +25,7 @@
 //! layers. The result does not depend on the number of threads.
 
 use crate::bits::Bits3;
+use rayon::prelude::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Longest run level kept: `2^5 = 32` cells. Longer runs use more probes.
@@ -43,8 +44,9 @@ pub struct Shape {
     /// (x0, x1, dy, dz): the mask as runs of cells `x0..x1`.
     runs: Vec<[u16; 4]>,
     /// For each run, a lower bound of the distance sum over this run and
-    /// all later ones at any free position.
-    rest: Vec<u32>,
+    /// all later ones at any free position; first for positions out of reach
+    /// of every wall and the floor, then for all positions.
+    rest: [Vec<u32>; 2],
 }
 
 impl Shape {
@@ -71,24 +73,39 @@ impl Shape {
                 }
             }
         }
-        let bound = |r: &[u16; 4]| -> u32 {
-            let near = (dmax as usize).min(clear + 1);
+        // Depth of each cell: L1 distance to the nearest cell outside the
+        // mask. On the way from a cell to another part, the last cell of the
+        // mask is at least `depth - 1` steps in, and it is farther than
+        // `clear` from the part.
+        let mut depth = vec![0u8; d[0] * d[1] * d[2]];
+        mask.for_each(|x, y, z| depth[(z * d[1] + y) * d[0] + x] = [x + 1, d[0] - x, y + 1, d[1] - y, z + 1, d[2] - z].into_iter().min().unwrap().min(255) as u8);
+        l1_rows(&mut depth, d[0]);
+        l1_across(&mut depth, d[0], d[0] * d[1]);
+        l1_across(&mut depth, d[0] * d[1], usize::MAX);
+        let bound = |r: &[u16; 4], walls: bool| -> u32 {
             let (y, z) = (r[2] as usize, r[3] as usize);
-            let side = near.min(y + 1).min(d[1] - y).min(z + 1);
-            (r[0] as usize..r[1] as usize).map(|x| side.min(x + 1).min(d[0] - x) as u32).sum()
+            let side = (y + 1).min(d[1] - y).min(z + 1);
+            (r[0] as usize..r[1] as usize)
+                .map(|x| {
+                    let near = (depth[(z * d[1] + y) * d[0] + x] as usize + clear).min(dmax as usize);
+                    (if walls { near.min(side).min(x + 1).min(d[0] - x) } else { near }) as u32
+                })
+                .sum()
         };
-        // Runs with a low bound say the most about how far a position is
-        // from its best case; a stride spreads the early ones over the part.
+        // A stride spreads the runs looked at first over the whole part.
         let n = runs.len();
         let mut stride = (n as f64 * 0.618) as usize | 1;
         while gcd(stride, n.max(1)) != 1 {
             stride += 2;
         }
         let runs: Vec<[u16; 4]> = (0..n).map(|i| runs[(i * stride + n / 2) % n]).collect();
-        let mut rest: Vec<u32> = runs.iter().map(bound).collect();
-        for i in (0..n.saturating_sub(1)).rev() {
-            rest[i] += rest[i + 1];
-        }
+        let rest = [false, true].map(|walls| {
+            let mut rest: Vec<u32> = runs.iter().map(|r| bound(r, walls)).collect();
+            for i in (0..n.saturating_sub(1)).rev() {
+                rest[i] += rest[i + 1];
+            }
+            rest
+        });
         let mut cover: Vec<(u8, u16, u16, u16)> = Vec::new();
         for r in &runs {
             let len = (r[1] - r[0]) as usize;
@@ -105,6 +122,42 @@ impl Shape {
         // stable and keeps the spread-out order within a level).
         cover.sort_by_key(|p| std::cmp::Reverse(p.0));
         Shape { dims: d, ncells: mask.count() as u32, probes: cover, runs, rest }
+    }
+}
+
+/// Settle L1 distances along each row of `n` cells.
+fn l1_rows(d: &mut [u8], n: usize) {
+    for row in d.chunks_mut(n) {
+        let mut v = u8::MAX;
+        for c in row.iter_mut() {
+            v = v.saturating_add(1).min(*c);
+            *c = v;
+        }
+        for c in row.iter_mut().rev() {
+            v = v.saturating_add(1).min(*c);
+            *c = v;
+        }
+    }
+}
+
+/// Settle L1 distances between consecutive slices of `n` cells, separately
+/// for each block of `block` cells.
+fn l1_across(d: &mut [u8], n: usize, block: usize) {
+    for d in d.chunks_mut(block) {
+        let m = d.len() / n;
+        for i in 1..m {
+            let (a, b) = d.split_at_mut(i * n);
+            step(&a[(i - 1) * n..], &mut b[..n]);
+        }
+        for i in (1..m).rev() {
+            let (a, b) = d.split_at_mut(i * n);
+            step(&b[..n], &mut a[(i - 1) * n..]);
+        }
+    }
+    fn step(from: &[u8], to: &mut [u8]) {
+        for (t, f) in to.iter_mut().zip(from) {
+            *t = (*t).min(f.saturating_add(1));
+        }
     }
 }
 
@@ -169,13 +222,23 @@ impl Fields {
                     }
                 }
                 f.widen(row);
-                for x in 0..g[0] {
-                    let i = row * g[0] + x;
-                    f.dist[i] = if occ[i] != 0 { 0 } else { (x + 1).min(g[0] - x).min(y + 1).min(g[1] - y).min(z + 1).min(dmax as usize) as u8 };
-                }
             }
         }
-        f.relax([0; 3], g);
+        let plane = g[0] * g[1];
+        f.dist.par_chunks_mut(plane).enumerate().for_each(|(z, d)| {
+            for (i, v) in d.iter_mut().enumerate() {
+                let (x, y) = (i % g[0], i / g[0]);
+                *v = if occ[z * plane + i] != 0 { 0 } else { (x + 1).min(g[0] - x).min(y + 1).min(g[1] - y).min(z + 1).min(dmax as usize) as u8 };
+            }
+            l1_rows(d, g[0]);
+            l1_across(d, g[0], usize::MAX);
+        });
+        l1_across(&mut f.dist, plane, usize::MAX);
+        f.pre[..(g[0] + 1) * g[1] * g[2]].par_chunks_mut(g[0] + 1).zip(f.dist.par_chunks(g[0])).with_min_len(256).for_each(|(p, d)| {
+            for x in 0..g[0] {
+                p[x + 1] = p[x].wrapping_add(d[x] as u16);
+            }
+        });
         f
     }
 
@@ -198,56 +261,6 @@ impl Fields {
                 let full = self.blocked[j * self.level + w] == u64::MAX;
                 let s = &mut self.solid[j * self.solid_level + w / 64];
                 *s = *s & !(1 << (w % 64)) | (full as u64) << (w % 64);
-            }
-        }
-    }
-
-    /// Settle distances inside a box after cells in it were lowered, and
-    /// refresh the prefix sums of its rows.
-    fn relax(&mut self, lo: [usize; 3], hi: [usize; 3]) {
-        let g = self.g;
-        let (sy, sz) = (g[0], g[0] * g[1]);
-        let d = &mut self.dist;
-        for z in lo[2]..hi[2] {
-            for y in lo[1]..hi[1] {
-                let row = (z * g[1] + y) * g[0];
-                for i in row + lo[0]..row + hi[0] {
-                    let mut v = d[i];
-                    if i > row + lo[0] {
-                        v = v.min(d[i - 1].saturating_add(1));
-                    }
-                    if y > lo[1] {
-                        v = v.min(d[i - sy].saturating_add(1));
-                    }
-                    if z > lo[2] {
-                        v = v.min(d[i - sz].saturating_add(1));
-                    }
-                    d[i] = v;
-                }
-            }
-        }
-        for z in (lo[2]..hi[2]).rev() {
-            for y in (lo[1]..hi[1]).rev() {
-                let row = (z * g[1] + y) * g[0];
-                for i in (row + lo[0]..row + hi[0]).rev() {
-                    let mut v = d[i];
-                    if i + 1 < row + hi[0] {
-                        v = v.min(d[i + 1].saturating_add(1));
-                    }
-                    if y + 1 < hi[1] {
-                        v = v.min(d[i + sy].saturating_add(1));
-                    }
-                    if z + 1 < hi[2] {
-                        v = v.min(d[i + sz].saturating_add(1));
-                    }
-                    d[i] = v;
-                }
-                let p = &mut self.pre[(z * g[1] + y) * (g[0] + 1)..][..g[0] + 1];
-                let mut s = p[lo[0]];
-                for x in lo[0]..g[0] {
-                    s = s.wrapping_add(d[row + x] as u16);
-                    p[x + 1] = s;
-                }
             }
         }
     }
@@ -283,11 +296,41 @@ impl Fields {
             }
         }
         let p = [q[0] as usize, q[1] as usize, q[2] as usize];
-        mask.for_each(|x, y, z| self.dist[((p[2] + z) * g[1] + p[1] + y) * g[0] + p[0] + x] = 0);
         let c = self.dmax as usize;
         let lo = [0, 1, 2].map(|a| p[a].saturating_sub(c));
         let hi = [0, 1, 2].map(|a| (p[a] + mask.dims[a] + c).min(g[a]));
-        self.relax(lo, hi);
+        // Distance to the new part alone, inside the box it can reach.
+        let n = [0, 1, 2].map(|a| hi[a] - lo[a]);
+        let at = [0, 1, 2].map(|a| p[a] - lo[a]);
+        let plane = n[0] * n[1];
+        let mut own = vec![self.dmax; plane * n[2]];
+        mask.for_each(|x, y, z| own[((at[2] + z) * n[1] + at[1] + y) * n[0] + at[0] + x] = 0);
+        for z in at[2]..at[2] + mask.dims[2] {
+            l1_rows(&mut own[z * plane + at[1] * n[0]..][..mask.dims[1] * n[0]], n[0]);
+            l1_across(&mut own[z * plane..][..plane], n[0], usize::MAX);
+        }
+        l1_across(&mut own, plane, usize::MAX);
+        for (i, own) in own.chunks(n[0]).enumerate() {
+            let row = (lo[2] + i / n[1]) * g[1] + lo[1] + i % n[1];
+            let d = &mut self.dist[row * g[0] + lo[0]..][..n[0]];
+            let mut closer = false;
+            for (d, o) in d.iter().zip(own) {
+                closer |= o < d;
+            }
+            if !closer {
+                continue;
+            }
+            let pre = &mut self.pre[row * (g[0] + 1) + lo[0]..(row + 1) * (g[0] + 1)];
+            let old_end = pre[n[0]];
+            for x in 0..n[0] {
+                d[x] = d[x].min(own[x]);
+                pre[x + 1] = pre[x].wrapping_add(d[x] as u16);
+            }
+            let less = old_end.wrapping_sub(pre[n[0]]);
+            for v in &mut pre[n[0] + 1..] {
+                *v = v.wrapping_sub(less);
+            }
+        }
         self.changes.push([[0, 1, 2].map(|a| lo[a].min(p[a].saturating_sub(r))), [0, 1, 2].map(|a| hi[a].max((p[a] + mask.dims[a] + r).min(g[a])))]);
     }
 
@@ -322,7 +365,7 @@ impl Fields {
         // Is any position of a layer still worth a look?
         let layer = |z: usize| -> Option<f32> {
             let zt = (score.zterm)(z + p[2]);
-            (sh.rest[0] as f32 * inv + zt <= limit()).then_some(zt)
+            (sh.rest[1][0] as f32 * inv + zt <= limit()).then_some(zt)
         };
         // Of the positions `cand` of the word at `at`, those that are free.
         let free = |at: usize, cand: u64| -> u64 {
@@ -341,15 +384,21 @@ impl Fields {
         let mut visit = |at: usize, zt: f32, open: u64, trapped: &mut bool| -> Open {
             let (row, w) = (at / self.stride, at % self.stride);
             let base = row * (g[0] + 1) + w * 64;
+            let (x, y, z, c) = (w * 64, row % g[1], row / g[1], self.dmax as usize);
+            let inside = x + 1 >= c && x + 63 + p[0] + c <= g[0] + 1 && y + 1 >= c && y + p[1] + c <= g[1] + 1 && z + 1 >= c;
+            let rest = &sh.rest[!inside as usize];
             // Distance sums of all 64 positions at once, a few runs at a
             // time, until even the lowest free one is out of reach. Blocked
             // positions start so high that they never count.
+            if rest[0] as f32 * inv + zt > limit() {
+                return Open { at: at as u32, least: rest[0], bits: open };
+            }
             let mut sums = [0u32; 64];
             for (i, s) in sums.iter_mut().enumerate() {
                 *s = if open >> i & 1 == 0 { BLOCKED } else { 0 };
             }
             let mut least = 0;
-            for (rs, rest) in runs.chunks(CHUNK).zip(sh.rest.chunks(CHUNK)) {
+            for (rs, rest) in runs.chunks(CHUNK).zip(rest.chunks(CHUNK)) {
                 if (least + rest[0]) as f32 * inv + zt > limit() {
                     return Open { at: at as u32, least: least + rest[0], bits: open };
                 }
@@ -382,7 +431,7 @@ impl Fields {
                 if s > limit() || found.as_ref().is_some_and(|f| s >= f.0) {
                     continue;
                 }
-                match accept([x as u16, (row % g[1]) as u16, (row / g[1]) as u16]) {
+                match accept([x as u16, y as u16, z as u16]) {
                     Some(a) => {
                         found = Some((s, gi, a));
                         // scores are not negative, so their bits sort like
