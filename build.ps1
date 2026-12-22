@@ -49,6 +49,19 @@ if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) was not found. Install it (see 
 # Windows limits path lengths; keep build artefacts on a short path.
 if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:USERPROFILE '.powdernest-build\target' }
 
+# The compiler writes source paths into the programs (for panic messages).
+# Shorten them so that no program contains the name of the account it was built in.
+$home1 = $env:USERPROFILE
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $home1 '.cargo' }
+$remap = @(
+    "--remap-path-prefix=$home1=home",
+    "--remap-path-prefix=$cargoHome=cargo",
+    "--remap-path-prefix=$($env:CARGO_TARGET_DIR)=target",
+    "--remap-path-prefix=$($env:CARGO_TARGET_DIR.Replace('/', '\'))=target",
+    "--remap-path-prefix=$root=powdernest"
+)
+$env:CARGO_ENCODED_RUSTFLAGS = $remap -join [char]0x1f
+
 $version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 Write-Host "Building PowderNest $version"
 
@@ -58,6 +71,11 @@ if (-not $SkipTests) {
 }
 & $cargo build --release --locked -p pn-app -p pn-cli
 if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
+
+foreach ($exe in 'PowderNest.exe', 'pnest.exe') {
+    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Join-Path $env:CARGO_TARGET_DIR "release\$exe")))
+    if ($text -match [regex]::Escape($home1) -or $text -match [regex]::Escape($home1.Replace('\', '/'))) { throw "$exe contains the path of this account's folder" }
+}
 
 $dist = Join-Path $root 'dist'
 $stage = Join-Path $dist 'stage'
