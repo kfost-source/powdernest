@@ -190,3 +190,31 @@ fn the_fields_after_local_updates_equal_fields_built_afresh() {
     }
     assert!(st.placed.len() > 6);
 }
+
+#[test]
+fn the_plan_refines_the_grid_only_as_far_as_it_pays_and_fits() {
+    let profile = pn_model::PrinterProfile::builtin();
+    let plan = |build: f64, copies: u32, time: f64| -> (Geometry, u8) {
+        let mut p = Params::from_profile(&profile);
+        p.voxel_size_um = 100;
+        p.build_volume_mm = [build; 3];
+        p.time_budget_s = time;
+        p.tuning.local_update = true;
+        let e = 3_000_000;
+        let v = vec![[0, 0, 0], [e, 0, 0], [e, e, 0], [0, e, 0], [0, 0, e], [e, 0, e], [e, e, e], [0, e, e]];
+        let t = vec![[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+        let mut part = pn_model::PartEntry::new("cube", pn_model::Mesh { vertices: v, triangles: t }, Default::default());
+        part.quantity = copies;
+        let job = Job { parts: vec![part] };
+        assert!(use_direct(&job, &p));
+        let q = plan_direct(&job, &p);
+        (choose_geometry(&q), q.tuning.distance_cap)
+    };
+    // 0.5 mm cells become 0.2 mm; the distance cap stays 6 mm
+    let (geo, cap) = plan(100.0, 1000, 300.0);
+    assert_eq!((geo.k, cap), (2, 30));
+    // cells are never finer than a tenth of the gap
+    assert_eq!(plan(40.0, 1000, 300.0).0.k, 2);
+    // and the grid stays coarser when there is no time for a fine one
+    assert!(plan(100.0, 20_000, 5.0).0.k > 2);
+}

@@ -1042,6 +1042,9 @@ const DIRECT_SECONDS_PER_SCANNED_CELL: f64 = 1.3e-11;
 const DIRECT_SECONDS_PER_LOCAL_CELL: f64 = 5.0e-9;
 /// Largest packing grid of the direct search, in cells (about 1 GB).
 const DIRECT_MAX_CELLS: f64 = 1.28e8;
+/// Cells smaller than the gap divided by this bring no lower builds: a cell
+/// is then a few percent of the pitch of the smallest parts.
+const DIRECT_CELLS_PER_GAP: i64 = 10;
 
 /// The work plan for the direct search: a finer packing grid, as far as the
 /// time budget allows. The distance field keeps its reach in millimetres.
@@ -1055,7 +1058,10 @@ fn plan_direct(job: &Job, params: &Params) -> Params {
         p.tuning.distance_cap = ((params.tuning.distance_cap as i64 * k_plain + k / 2) / k).clamp(1, 255) as u8;
         k
     };
-    let mut target = ((plain as f64 * params.tuning.local_cells as f64).min(DIRECT_MAX_CELLS) as u64).max(plain);
+    let gap = params.gap_linear_voxels.max(params.gap_diagonal_voxels) as i64;
+    let k_min = ((gap + DIRECT_CELLS_PER_GAP - 1) / DIRECT_CELLS_PER_GAP).max(1);
+    let usable: f64 = params.grid().dims.iter().map(|d| (*d as i64 - 2 * params.wall_margin_voxels as i64) as f64 / k_min as f64).product();
+    let mut target = ((plain as f64 * params.tuning.local_cells as f64).min(DIRECT_MAX_CELLS).min(usable) as u64).max(plain);
     let mut k = set(&mut p, target);
     if !params.tuning.fit_work_to_budget {
         return p;
