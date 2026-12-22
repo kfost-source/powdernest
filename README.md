@@ -240,4 +240,4 @@ Start with the final summary, then the design note.
 
 PowderNest is released under the MIT licence; see [`LICENSE`](LICENSE). The open-source components it includes, and their licences, are listed in [`THIRD-PARTY.md`](THIRD-PARTY.md).
 
-The published 1.0.0 installer was built before the licence file was added and does not contain it; later packages include it as `LICENSE.txt`.
+Every package includes the licence as `LICENSE.txt`.

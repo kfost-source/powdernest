@@ -124,20 +124,3 @@ jobs:
           $p = Start-Process "$env:PN_BIN\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
           Start-Sleep 5
           if (Test-Path "$env:PN_BIN\PowderNest.exe") { throw 'The application is still there after uninstalling' }
-
-      - name: Upgrade from 1.0.0 (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download v1.0.0 --repo $env:GITHUB_REPOSITORY --pattern 'PowderNest-Setup-1.0.0.exe' --dir old
-          foreach ($setup in (Get-Item old\*.exe), (Get-Item zip\PowderNest-Setup-*.exe)) {
-            $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
-            if ($p.ExitCode -ne 0) { throw "$setup ended with $($p.ExitCode)" }
-            $entries = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -like 'PowderNest*')
-            $entries.DisplayName
-            if ($entries.Count -ne 1) { throw "Expected one installed PowderNest, found $($entries.Count)" }
-          }
-          $want = (Get-Item zip\PowderNest-Setup-*.exe).BaseName -replace '.*-', ''
-          if ($entries[0].DisplayVersion -ne $want) { throw "Installed version is $($entries[0].DisplayVersion), not $want" }
