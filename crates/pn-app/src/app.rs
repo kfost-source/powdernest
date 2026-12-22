@@ -731,11 +731,15 @@ impl App {
                 let why = match out.stop_reason {
                     pn_engine::StopReason::SinglePass => "single pass",
                     pn_engine::StopReason::Converged => "stopped early: converged",
+                    pn_engine::StopReason::HeightFloor => "stopped early: lowest possible height",
                     pn_engine::StopReason::RoundLimit => "round limit reached",
                     pn_engine::StopReason::TimeBudget => "time budget reached",
                     pn_engine::StopReason::Cancelled => "cancelled",
                 };
                 kv(ui, "Search", format!("{} rounds, {}", m.search_rounds, why));
+                if let Some(g) = &m.packing_grid {
+                    kv(ui, "Packing grid", format!("{:.2} mm cells, {}", out.grid.vox_to_mm(g.cell_voxels), if g.coarse_attempt && m.build_height_voxels <= g.height_floor_voxels { "lowest possible height" } else { "as planned" }));
+                }
             });
             // 4: selection, unplaced parts, parameters
             let ui = &mut cols[3];

@@ -4,6 +4,7 @@
 //! user interface or any machine; the hardware is only consulted to derive
 //! default thread and memory limits.
 
+use crate::grid_choice::GridChoice;
 use crate::metrics::{layout_metrics, EnergyMetrics, Metrics};
 use crate::prep::prepare;
 use crate::shapes::ShapeCache;
@@ -66,6 +67,10 @@ pub enum StopReason {
     /// The search stopped because further rounds brought no improvement.
     #[serde(rename = "converged")]
     Converged,
+    /// Every part is placed and the build is as low as its tallest part
+    /// allows, so no search can lower it.
+    #[serde(rename = "height_floor")]
+    HeightFloor,
     #[serde(rename = "round_limit")]
     RoundLimit,
     #[serde(rename = "time_budget")]
@@ -79,6 +84,7 @@ impl StopReason {
         match self {
             StopReason::SinglePass => "single_pass",
             StopReason::Converged => "converged",
+            StopReason::HeightFloor => "height_floor",
             StopReason::RoundLimit => "round_limit",
             StopReason::TimeBudget => "time_budget",
             StopReason::Cancelled => "cancelled",
@@ -88,6 +94,7 @@ impl StopReason {
         match self {
             StopReason::SinglePass => "finished in a single pass",
             StopReason::Converged => "stopped early: further search brought no improvement",
+            StopReason::HeightFloor => "stopped early: the build is as low as its tallest part allows",
             StopReason::RoundLimit => "stopped at the round limit",
             StopReason::TimeBudget => "stopped at the time budget",
             StopReason::Cancelled => "cancelled by the operator",
@@ -204,6 +211,8 @@ pub struct PackResult {
     pub stop_reason: StopReason,
     pub pack_seconds: f64,
     pub refine_seconds: f64,
+    /// Set when the packing grid was chosen per job.
+    pub grid: Option<GridChoice>,
 }
 
 /// The detected hardware (probed once per process).
@@ -288,7 +297,7 @@ pub fn nest(job: &Job, params: &Params, profile: &PrinterProfile, opts: &NestOpt
             PackerKind::BoundingBox => {
                 let t = Instant::now();
                 let layout = crate::baseline::pack(&prep);
-                PackResult { layout, rounds: 1, stop_reason: StopReason::SinglePass, pack_seconds: t.elapsed().as_secs_f64(), refine_seconds: 0.0 }
+                PackResult { layout, rounds: 1, stop_reason: StopReason::SinglePass, pack_seconds: t.elapsed().as_secs_f64(), refine_seconds: 0.0, grid: None }
             }
             PackerKind::TrueShape => crate::pack::run(&prep, &ctl),
         };
@@ -345,6 +354,7 @@ pub fn nest(job: &Job, params: &Params, profile: &PrinterProfile, opts: &NestOpt
         metrics.seconds.refine = packed.refine_seconds;
         metrics.seconds.verify = verify_s;
         metrics.search_rounds = packed.rounds;
+        metrics.packing_grid = packed.grid;
         metrics.stop_reason = packed.stop_reason.as_str().to_string();
         metrics.threads = threads;
         debug_assert_eq!(metrics.build_height_voxels, report.height_voxels);
