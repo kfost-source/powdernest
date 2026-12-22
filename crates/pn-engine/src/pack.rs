@@ -84,8 +84,8 @@ pub fn choose_geometry(params: &Params) -> Geometry {
 pub fn estimate_grid_bytes(job: &Job, params: &Params) -> u64 {
     if use_direct(job, params) {
         let g = choose_geometry(&plan_direct(job, params)).g;
-        // state (keep-out u16, occupancy), a snapshot of it, search fields
-        return ((g[0] * g[1] * g[2]) as f64 * (2.0 * 3.0 + Fields::BYTES_PER_CELL)) as u64;
+        // state (keep-out u16, occupancy) and search fields
+        return ((g[0] * g[1] * g[2]) as f64 * (3.0 + Fields::BYTES_PER_CELL)) as u64;
     }
     let geo = choose_geometry(params);
     let n = (good_size(geo.g[0]) * good_size(geo.g[1]) * good_size(geo.g[2])) as u64;
@@ -223,6 +223,16 @@ impl State {
             placed: Vec::new(),
             fields: None,
         }
+    }
+
+    /// Back to an empty grid, keeping the memory.
+    fn clear(&mut self) {
+        self.keep.fill(0);
+        self.occ.fill(0);
+        self.lmax.iter_mut().for_each(|l| l.fill(-1));
+        self.lmin.iter_mut().for_each(|l| l.fill(i16::MAX));
+        self.placed.clear();
+        self.fields = None;
     }
 
     #[inline]
@@ -376,6 +386,39 @@ impl State {
             return Some(di as u8);
         }
         None
+    }
+}
+
+/// A packing state to come back to.
+enum Snapshot {
+    Copy(State),
+    /// The placement list alone; the grids are rebuilt from it. For the
+    /// direct search, whose parts are small and whose grid may be large.
+    List(Vec<Placed>),
+}
+
+impl Snapshot {
+    fn take(st: &mut State, direct: bool) -> Snapshot {
+        // The search fields are of no use afterwards: lifting parts discards
+        // them.
+        st.fields = None;
+        if direct {
+            Snapshot::List(st.placed.clone())
+        } else {
+            Snapshot::Copy(st.clone())
+        }
+    }
+
+    fn restore(self, st: &mut State) {
+        match self {
+            Snapshot::Copy(s) => *st = s,
+            Snapshot::List(list) => {
+                st.clear();
+                for p in list {
+                    st.place(p.inst, &p.cp, p.q, p.esc);
+                }
+            }
+        }
     }
 }
 
@@ -1207,8 +1250,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
             }
             round += 1;
             let mut rng = Rng(params.seed ^ (round as u64).wrapping_mul(0xa076_1d64_78bd_642f));
-            st.fields = None; // lifting parts would discard them anyway
-            let snapshot = st.clone();
+            let snapshot = Snapshot::take(&mut st, direct);
             let snapshot_reasons = reasons.clone();
             let h = st.height();
             let (b0, b1) = (params.tuning.lift_band_min as f64, params.tuning.lift_band_max.max(params.tuning.lift_band_min) as f64);
@@ -1263,7 +1305,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
                 i = end;
             }
             if aborted {
-                st = snapshot;
+                snapshot.restore(&mut st);
                 reasons = snapshot_reasons;
                 continue; // the loop head records why we stop
             }
@@ -1273,7 +1315,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
                 best = obj;
                 stall = 0;
             } else {
-                st = snapshot;
+                snapshot.restore(&mut st);
                 reasons = snapshot_reasons;
                 stall += 1;
             }
