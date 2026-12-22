@@ -69,6 +69,10 @@ macOS 11 or later. The application is not signed with an Apple developer certifi
 | Energy measurement | CPU package and NVIDIA GPU | the same, but the CPU counter is readable by root only | not available; CPU time is reported instead |
 | Package | installer | archive with a per-user install script | disk image |
 
+The Linux package is tested on Ubuntu 22.04 (x86-64) with a software Vulkan driver, the macOS package on macOS 15 on Apple Silicon and Intel. Other versions, and Linux with a real graphics card, have not been tried.
+
+Nesting proposes positions with floating-point arithmetic, so a processor of another family (Apple Silicon against x86-64) can arrive at a different layout for the same job. Every layout is still checked with exact integer arithmetic, and a layout exported on one system can be verified on any other.
+
 ### From launch to an exported job
 
 1. **Parts.** Click **Random parts…**, keep the defaults and click **Generate**. (Or click **Add files…** and pick STL, 3MF or OBJ files. STL and OBJ carry no units; the unit is set under Settings ▸ Advanced and defaults to millimetres.)
