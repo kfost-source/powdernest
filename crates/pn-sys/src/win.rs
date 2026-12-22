@@ -51,7 +51,7 @@ impl OwnedHandle {
     /// Takes ownership of `h`; None for a null or invalid handle.
     pub(crate) fn new(h: HANDLE) -> Option<OwnedHandle> {
         let v = h as isize;
-        (v != 0 && v != -1).then_some(OwnedHandle(v))
+        (v != 0 && v != -1).then(|| OwnedHandle(v))
     }
     pub(crate) fn raw(&self) -> HANDLE {
         self.0 as HANDLE

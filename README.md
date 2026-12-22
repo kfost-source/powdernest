@@ -31,7 +31,7 @@ With Git Bash or on Linux, put `SHA256SUMS` next to the downloads and run `sha25
 
 These values identify the published 1.0.0 files. An installer you build yourself from this source works the same but has a different checksum.
 
-### Install
+### Install on Windows
 
 Run `PowderNest-Setup-<version>.exe`. It installs for the current user only, needs no administrator rights and no network, and adds a Start menu entry. Windows will warn that the publisher is unknown because the installer is not code-signed; choose **More info**, then **Run anyway**.
 
@@ -41,6 +41,33 @@ The installer puts two programs in `%LOCALAPPDATA%\Programs\PowderNest`:
 - `pnest.exe`, the command-line tool (optionally added to your PATH)
 
 Settings and logs are kept in `%LOCALAPPDATA%\PowderNest`, never in the install folder. Uninstall from **Settings ▸ Apps**; the uninstaller asks whether to remove them.
+
+### Install on Linux
+
+There is no published Linux download yet; build the package from source with `./build.sh` (see [From clone to a package](#from-clone-to-a-package)). Then:
+
+```sh
+tar -xzf PowderNest-<version>-linux-x86_64.tar.gz
+./PowderNest-<version>-linux-x86_64/install.sh
+```
+
+It installs for the current user, without root rights, into `~/.local/lib/powdernest`, puts `PowderNest` and `pnest` in `~/.local/bin` and adds a menu entry. To remove it, run `~/.local/lib/powdernest/uninstall.sh` (`--remove-data` also deletes settings and logs, which are kept in `~/.local/share/PowderNest`).
+
+The desktop application needs a Vulkan driver (on Debian and Ubuntu: `mesa-vulkan-drivers`, or the NVIDIA driver), Wayland or X11, and a running desktop portal (`xdg-desktop-portal`) for the file dialogs. `pnest` needs none of these.
+
+### Install on macOS
+
+There is no published macOS download yet; build the package from source with `./build.sh`. Open the `.dmg` and drag **PowderNest** to **Applications**. The command-line tool is inside the application: `/Applications/PowderNest.app/Contents/MacOS/pnest`.
+
+macOS 11 or later. The application is not signed with an Apple developer certificate, so a copy that was downloaded is blocked the first time: open **System Settings ▸ Privacy & Security** and choose **Open Anyway**. Settings and logs are kept in `~/Library/Application Support/PowderNest`.
+
+### What differs between the systems
+
+| | Windows | Linux | macOS |
+|---|---|---|---|
+| Worker threads kept on the performance cores | yes | yes | no: macOS has no thread affinity |
+| Energy measurement | CPU package and NVIDIA GPU | the same, but the CPU counter is readable by root only | not available; CPU time is reported instead |
+| Package | installer | archive with a per-user install script | disk image |
 
 ### From launch to an exported job
 
@@ -91,14 +118,16 @@ A layout is only reported once the independent verifier has passed it:
 | `crates/pn-sys` | Hardware detection, process statistics, energy measurement |
 | `crates/pn-view` | The 3D preview widget (egui + wgpu) |
 | `crates/pn-cli` | `pnest` |
-| `crates/pn-app` | `PowderNest.exe` |
+| `crates/pn-app` | The desktop application, `PowderNest` |
 | `profiles/default.json` | The default printer profile (voxel range, build volume) |
-| `installer/powdernest.iss` | Inno Setup script |
+| `installer/` | Inno Setup script (Windows), install scripts (Linux), bundle description (macOS) |
 | `docs/` | Final summary, design note, decisions log, improvement log, benchmark report, usability review |
 
 The engine is a library (`pn_engine::nest`) with no dependency on the interface and no knowledge of any machine. A different printer is a different profile file.
 
-### From clone to a built installer
+### From clone to a package
+
+#### Windows
 
 Prerequisites, all per-user with no administrator rights:
 
@@ -118,6 +147,18 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
 It runs the test suite, builds both programs in release mode and writes `dist\PowderNest-Setup-<version>.exe`, printing its size and SHA-256. The version comes from `Cargo.toml` and is stamped into the installer, both programs and every exported manifest. Dependencies are pinned by `Cargo.lock`. The first build downloads the crates; after that it works offline.
+
+#### Linux and macOS
+
+Install [Rust](https://rustup.rs) and a C linker (Linux: the `gcc` package; macOS: `xcode-select --install`), then:
+
+```sh
+./build.sh
+```
+
+It runs the test suite and writes `dist/PowderNest-<version>-linux-<arch>.tar.gz` or `dist/PowderNest-<version>-macos-<arch>.dmg` for the machine it runs on. `./build.sh --skip-tests` only builds and packages.
+
+The workflow `.github/workflows/platforms.yml` does this on Linux x86-64, Apple Silicon and Intel Macs for every push to `main`, then installs the package and uses the installed copy: self-test, nest, verify, replay and the scripted walkthrough of the desktop application.
 
 ### Download zip
 
