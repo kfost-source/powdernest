@@ -1,6 +1,6 @@
 # Final summary
 
-PowderNest 1.0.0 was delivered on 20 December 2026. Version 1.1.0, described first, is the current source and has not been published. The rest of this document describes 1.0.0; points that 1.1.0 changes are marked.
+PowderNest 1.0.0 was delivered on 20 December 2026. Version 1.1.0, described first, was published on 22 December 2026. The rest of this document describes 1.0.0; points that 1.1.0 changes are marked.
 
 ## Version 1.1.0 (22 December 2026)
 
@@ -18,7 +18,7 @@ Four next steps from the list at the end of this document were tried, and Linux 
 - **Linux and macOS:** the program builds, passes its tests, installs and runs on Ubuntu 22.04 (x86-64) and macOS 15 (Apple Silicon and Intel), tested on GitHub's machines.
 - **Tests:** 201, all passing. Nothing in the verifier's known-answer tests was loosened.
 
-What 1.1.0 has **not** been tested on: Linux with a real graphics card, other Linux distributions or macOS versions, use by hand on Linux or macOS, and benchmarks on either. The 1.1.0 Windows installer has been built but not installed.
+What 1.1.0 has **not** been tested on: Linux with a real graphics card, other Linux distributions or macOS versions, use by hand on Linux or macOS, and benchmarks on either. The Windows installer is installed and used by script on a fresh Windows Server 2025 machine, not on a fresh Windows 11.
 
 ## What works
 

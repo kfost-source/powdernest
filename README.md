@@ -8,28 +8,44 @@ Parts float in the powder: there are no supports, no plate anchoring and no over
 
 ### Download and verify
 
-Version 1.0.0 is published as two files on the [v1.0.0 release page](https://github.com/kfost-source/powdernest/releases/tag/v1.0.0). You only need one of them.
+Version 1.1.0 is on the [v1.1.0 release page](https://github.com/kfost-source/powdernest/releases/tag/v1.1.0). You only need the one file for your system.
 
-| File | What it is | Size in bytes | SHA-256 |
-|---|---|---|---|
-| `PowderNest-1.0.0-windows-x64.zip` | The installer plus a short `README.md` (what the application does, system requirements, install steps) | 7,437,213 | `78191228ce1f3d77d64ecd06290786be95c96eecb65762c440a855f67d37b6be` |
-| `PowderNest-Setup-1.0.0.exe` | The installer on its own | 7,994,612 | `038bd98ac3b23241c00a5053d666dec9dd2c2344b285db89d43aa8db4cd23dc3` |
+| System | File |
+|---|---|
+| Windows 11, 64-bit | `PowderNest-1.1.0-windows-x64.zip` (the installer plus a short `README.md`), or `PowderNest-Setup-1.1.0.exe` (the installer on its own) |
+| Linux, x86-64 | `PowderNest-1.1.0-linux-x86_64.tar.gz` |
+| macOS 11 or later, Apple Silicon | `PowderNest-1.1.0-macos-arm64.dmg` |
+| macOS 11 or later, Intel | `PowderNest-1.1.0-macos-x86_64.dmg` |
 
-The same checksums are in the file [`SHA256SUMS`](SHA256SUMS) at the top of this repository. To check a download in PowerShell, run this in the folder it was saved to and compare the result with the table:
-
-```powershell
-Get-FileHash .\PowderNest-1.0.0-windows-x64.zip -Algorithm SHA256
-```
-
-To download the zip from the command line instead of the browser (this works without signing in only while the repository is public):
+To download from the command line:
 
 ```powershell
-curl.exe -L -O https://github.com/kfost-source/powdernest/releases/download/v1.0.0/PowderNest-1.0.0-windows-x64.zip
+# Windows
+curl.exe -L -O https://github.com/kfost-source/powdernest/releases/download/v1.1.0/PowderNest-1.1.0-windows-x64.zip
 ```
 
-With Git Bash or on Linux, put `SHA256SUMS` next to the downloads and run `sha256sum -c SHA256SUMS`.
+```sh
+# Linux
+curl -LO https://github.com/kfost-source/powdernest/releases/download/v1.1.0/PowderNest-1.1.0-linux-x86_64.tar.gz
+# macOS, Apple Silicon (Intel: replace arm64 with x86_64)
+curl -LO https://github.com/kfost-source/powdernest/releases/download/v1.1.0/PowderNest-1.1.0-macos-arm64.dmg
+```
 
-These values identify the published 1.0.0 files. The source in this repository is version 1.1.0, which has not been published as a download: it nests faster and usually lower than 1.0.0 (see [the benchmark report](docs/benchmark-report.md)) and also runs on Linux and macOS. An installer you build yourself has a different checksum.
+The SHA-256 checksums of all files are in `SHA256SUMS` on the release page. Compare them with the checksum of your download:
+
+```powershell
+# Windows
+Get-FileHash .\PowderNest-1.1.0-windows-x64.zip -Algorithm SHA256
+```
+
+```sh
+# Linux: put SHA256SUMS next to the download
+sha256sum -c --ignore-missing SHA256SUMS
+# macOS
+shasum -a 256 PowderNest-1.1.0-macos-arm64.dmg
+```
+
+A package you build yourself from this source works the same but has a different checksum. What changed since 1.0.0 is in the [release notes](docs/releases/1.1.0.md).
 
 ### Install on Windows
 
@@ -44,7 +60,7 @@ Settings and logs are kept in `%LOCALAPPDATA%\PowderNest`, never in the install 
 
 ### Install on Linux
 
-There is no published Linux download yet; build the package from source with `./build.sh` (see [From clone to a package](#from-clone-to-a-package)). Then:
+Download `PowderNest-<version>-linux-x86_64.tar.gz` (for another processor, [build it from source](#from-clone-to-a-package)). Then:
 
 ```sh
 tar -xzf PowderNest-<version>-linux-x86_64.tar.gz
@@ -57,7 +73,7 @@ The desktop application needs a Vulkan driver (on Debian and Ubuntu: `mesa-vulka
 
 ### Install on macOS
 
-There is no published macOS download yet; build the package from source with `./build.sh`. Open the `.dmg` and drag **PowderNest** to **Applications**. The command-line tool is inside the application: `/Applications/PowderNest.app/Contents/MacOS/pnest`.
+Download the `.dmg` for your processor (Apple Silicon: `arm64`, Intel: `x86_64`). Open it and drag **PowderNest** to **Applications**. The command-line tool is inside the application: `/Applications/PowderNest.app/Contents/MacOS/pnest`.
 
 macOS 11 or later. The application is not signed with an Apple developer certificate, so a copy that was downloaded is blocked the first time: open **System Settings ▸ Privacy & Security** and choose **Open Anyway**. Settings and logs are kept in `~/Library/Application Support/PowderNest`.
 
@@ -166,7 +182,7 @@ Install [Rust](https://rustup.rs) and a C linker (Linux: the `gcc` package; macO
 
 It runs the test suite and writes `dist/PowderNest-<version>-linux-<arch>.tar.gz` or `dist/PowderNest-<version>-macos-<arch>.dmg` for the machine it runs on. `./build.sh --skip-tests` only builds and packages.
 
-The workflow `.github/workflows/platforms.yml` does this on Linux x86-64, Apple Silicon and Intel Macs for every push to `main`, then installs the package and uses the installed copy: self-test, nest, verify, replay and the scripted walkthrough of the desktop application.
+The workflow `.github/workflows/platforms.yml` does this on Linux x86-64, Apple Silicon and Intel Macs for every push to `main`, then installs the package and uses the installed copy: self-test, nest, verify, replay and the scripted walkthrough of the desktop application. For a version tag it also puts the three packages into a draft release; the Windows files are added by hand. `.github/workflows/check-downloads.yml` then downloads every file of the release onto fresh Windows, Linux and macOS machines, compares the checksums, installs and uses it.
 
 ### Download zip
 
@@ -216,4 +232,4 @@ Start with the final summary, then the design note.
 
 PowderNest is released under the MIT licence; see [`LICENSE`](LICENSE). The open-source components it includes, and their licences, are listed in [`THIRD-PARTY.md`](THIRD-PARTY.md).
 
-The published 1.0.0 installer was built before the licence file was added and does not contain it; installers built from this point on include it as `LICENSE.txt`.
+The published 1.0.0 installer was built before the licence file was added and does not contain it; later packages include it as `LICENSE.txt`.

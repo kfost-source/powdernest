@@ -1,10 +1,10 @@
 # Benchmark report
 
-Two versions are reported here: 1.1.0, the current source, and below it 1.0.0, the published version.
+Two versions are reported here: 1.1.0, the current one, and below it 1.0.0.
 
 ## Version 1.1.0
 
-Version 1.1.0 has not been published. These runs used the program built from the source, not an installed package, on the same machine as the 1.0.0 report below. Each cell is the median of three runs, one at a time, each started only when everything else on the machine used less than 6% of the processor. Energy is measured for the whole machine and includes idle power.
+These runs used the program built from the source, not an installed package, on the same machine as the 1.0.0 report below. Each cell is the median of three runs, one at a time, each started only when everything else on the machine used less than 6% of the processor. Energy is measured for the whole machine and includes idle power.
 
 "Before" is the 1.0.0 search, "after" is 1.1.0 with its default settings. The program version, 1.0.0 against 1.1.0, is the only thing that differs; parts, seeds, gaps and time budgets are the same.
 

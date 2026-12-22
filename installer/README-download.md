@@ -30,7 +30,7 @@ It does not slice, plan toolpaths, simulate heat or talk to a machine.
 Notes on these requirements:
 
 - **Only the "Tested on" column was tested.** The installer also accepts Windows 10 version 2004 or later and x64 emulation on ARM, but neither was tried.
-- **Memory depends on the job.** The benchmark jobs (up to 500 parts in a 300 mm cube at 10 µm voxels) peaked at 0.8 to 1.3 GB. Before a run, PowderNest estimates the memory it needs and refuses the job if that exceeds its budget (half of your RAM unless you change it) instead of slowing the machine down.
+- **Memory depends on the job.** The benchmark jobs (up to 500 parts in a 300 mm cube at 10 µm voxels) peaked at 0.1 to 1.3 GB. Before a run, PowderNest estimates the memory it needs and refuses the job if that exceeds its budget (half of your RAM unless you change it) instead of slowing the machine down.
 - **The command-line tool `pnest` needs no graphics adapter.**
 - No other software is needed: no runtimes, no redistributables.
 
@@ -79,9 +79,8 @@ A fuller guide, including the command line, is in the `README.md` that the insta
 ## Known limits
 
 - Parts are only arranged so that each can be removed in a straight line along an axis. Tighter arrangements that would need a part to be turned or steered out are never produced.
-- Gaps are tightened to the requested value vertically; sideways gaps can be somewhat wider than requested. They are never narrower.
-- It has been tested on one machine, in one Windows account. It has not been tested on a freshly installed Windows.
-- Jobs with many thousands of parts are slow.
+- Gaps between parts can be somewhat wider than requested. They are never narrower.
+- It has been used on one Windows 11 machine. The installer is also run by script on a fresh Windows Server 2025 machine for each release, not on a fresh Windows 11.
 
 ## Licences
 
