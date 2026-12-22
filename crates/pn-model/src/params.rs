@@ -96,6 +96,11 @@ pub struct SearchTuning {
     /// (0 = always refine down to single print voxels). Levels that are
     /// cheap to run are never skipped.
     pub refine_min_gain: f32,
+    /// Also place parts where they can only leave by several straight moves,
+    /// not just where one straight move takes them out.
+    pub multi_step_removal: bool,
+    /// Most straight moves such a part may need, including the last one.
+    pub multi_step_moves: u32,
     /// Refinement may also move parts sideways, turn them and re-place the
     /// highest ones, where that lowers the build.
     pub lateral_refine: bool,
@@ -163,6 +168,8 @@ impl Default for SearchTuning {
             restart_search: false,
             fit_work_to_budget: true,
             refine_min_gain: 0.002,
+            multi_step_removal: false,
+            multi_step_moves: 3,
             lateral_refine: false,
             lateral_rounds: 60,
             adaptive_grid: false,
@@ -203,6 +210,8 @@ impl SearchTuning {
             "restart_search" => self.restart_search = p(name, value)?,
             "fit_work_to_budget" => self.fit_work_to_budget = p(name, value)?,
             "refine_min_gain" => self.refine_min_gain = p(name, value)?,
+            "multi_step_removal" => self.multi_step_removal = p(name, value)?,
+            "multi_step_moves" => self.multi_step_moves = p(name, value)?,
             "lateral_refine" => self.lateral_refine = p(name, value)?,
             "lateral_rounds" => self.lateral_rounds = p(name, value)?,
             "adaptive_grid" => self.adaptive_grid = p(name, value)?,

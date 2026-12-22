@@ -16,7 +16,9 @@
 //! moved, and only along Z by a slide that is collision-free at every step,
 //! so "no earlier part above me in any shared column" stays true for every
 //! pair; parts that escape sideways are left alone and nothing may slide
-//! into their escape path.
+//! into their escape path. The same holds for parts that need several moves
+//! (`multistep.rs`): the packer hands over, for every part, the lowest height
+//! it may sink to without entering such a path.
 //!
 //! With `lateral_refine` on, `lateral.rs` also moves parts in any direction,
 //! once, on a coarse level. That can change a part's place in the placement
@@ -37,8 +39,12 @@ use std::sync::Arc;
 /// A placed part handed over by the packer, in placement order.
 pub struct RItem {
     pub placement: Placement,
-    /// Escape direction index: 0 +Z, 1 +X, 2 -X, 3 +Y, 4 -Y, 5 -Z.
+    /// Escape direction index: 0 +Z, 1 +X, 2 -X, 3 +Y, 4 -Y, 5 -Z,
+    /// 6 several moves.
     pub escape: u8,
+    /// Lowest Z the part may sink to, in voxels: the wall margin, or higher
+    /// where a multi-step path runs below it.
+    pub floor: i64,
 }
 
 /// What refinement achieved, for the report.
@@ -59,6 +65,7 @@ struct It {
     part: u32,
     rot: u16,
     esc: u8,
+    floor: i64,
     t: [i64; 3],
     dims: [i64; 3],
     solid: Arc<Solid>,
@@ -228,7 +235,9 @@ pub(crate) fn dilate_elem(b: &Bits3, elem: &CoarseElement) -> Bits3 {
 
 pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, deadline_s: f64) -> (Vec<Placement>, RefineStats) {
     let plain = refine(prep, geo, &items, ctl, deadline_s, false);
-    if !prep.params.tuning.lateral_refine || ctl.cancelled() || ctl.elapsed() > deadline_s {
+    // A sideways move could cross the way out of a part that needs several
+    // moves (escape 6); `floor` guards those ways against Z slides only.
+    if !prep.params.tuning.lateral_refine || items.iter().any(|i| i.escape > 5) || ctl.cancelled() || ctl.elapsed() > deadline_s {
         return plain;
     }
     // Sideways moves lower the layout on their own level, but may fill the
@@ -262,7 +271,7 @@ fn refine(prep: &Prepared, geo: &Geometry, items: &[RItem], ctl: &Control, deadl
             let part = &prep.job.parts[p.part as usize];
             let solid = prep.cache.solid(part, p.rotation);
             let dims = solid.dims(v);
-            It { part: p.part, rot: p.rotation, esc: r.escape, t: [p.translation[0] as i64, p.translation[1] as i64, p.translation[2] as i64], dims, solid }
+            It { part: p.part, rot: p.rotation, esc: r.escape, floor: r.floor.max(margin), t: [p.translation[0] as i64, p.translation[1] as i64, p.translation[2] as i64], dims, solid }
         })
         .collect();
     let n = its.len();
@@ -317,7 +326,7 @@ fn refine(prep: &Prepared, geo: &Geometry, items: &[RItem], ctl: &Control, deadl
             // Repeat while the part falls freely through the whole range.
             for _ in 0..64 {
                 let a = &its[ai];
-                let floor_j = (a.t[2] - margin) / m;
+                let floor_j = (a.t[2] - a.floor) / m;
                 let jmax = jcap.min(floor_j);
                 if jmax <= 0 {
                     break;
@@ -328,7 +337,9 @@ fn refine(prep: &Prepared, geo: &Geometry, items: &[RItem], ctl: &Control, deadl
                 // leaves sideways and was placed later.
                 let mut barred = false;
                 for (bi, b) in its.iter().enumerate() {
-                    if rank[bi] <= rank[ai] || b.esc == 0 || b.esc == 5 {
+                    // (-Z exits cannot be crossed by a slide; multi-step
+                    // paths are guarded by the floor.)
+                    if rank[bi] <= rank[ai] || b.esc == 0 || b.esc >= 5 {
                         continue;
                     }
                     let (mut blo, mut bhi) = (b.t, [b.t[0] + b.dims[0], b.t[1] + b.dims[1], b.t[2] + b.dims[2]]);

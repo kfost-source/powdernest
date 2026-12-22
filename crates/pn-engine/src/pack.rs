@@ -18,6 +18,9 @@
 //! unplaced) and re-inserts them in a perturbed order. A round is kept only
 //! if it improves the objective. The search stops when it stalls.
 
+#[path = "multistep.rs"]
+mod multistep;
+
 use crate::bits::Bits3;
 use crate::fft::{good_size, Fft3};
 use crate::grid_choice::FloorGoal;
@@ -29,9 +32,9 @@ use crate::shapes::{rotated_extent, voxel_dims};
 use pn_model::{Job, Layout, Params, Placement, UnplacedPart, UnplacedReason};
 use rayon::prelude::*;
 use rustfft::num_complex::Complex32;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 #[cfg(test)]
@@ -114,6 +117,8 @@ pub struct CPart {
     pub digest: u64,
     /// Prepared for the direct search, when the job uses it.
     pub shape: Option<crate::local::Shape>,
+    /// Leading cells per direction, built when a multi-step exit is sought.
+    lead: OnceLock<[Vec<[u16; 3]>; 6]>,
 }
 
 fn dilate(mask: &Bits3, elem: &CoarseElement) -> (Bits3, usize) {
@@ -183,7 +188,11 @@ impl CPart {
                 }
             }
         }
-        CPart { rot, dims, ncells: mask.count() as u32, digest: mask.digest(), mask, dil, r, lines, shape: None }
+        CPart { rot, dims, ncells: mask.count() as u32, digest: mask.digest(), mask, dil, r, lines, shape: None, lead: OnceLock::new() }
+    }
+
+    fn leading(&self) -> &[Vec<[u16; 3]>; 6] {
+        self.lead.get_or_init(|| multistep::leading_cells(&self.mask))
     }
 }
 
@@ -192,8 +201,10 @@ struct Placed {
     inst: u32,
     cp: Arc<CPart>,
     q: [u16; 3],
-    /// Escape direction found when the part was placed.
+    /// Escape direction found when the part was placed, or
+    /// `multistep::MULTI` when it needs the several moves in `way`.
     esc: u8,
+    way: Option<Arc<multistep::Way>>,
 }
 
 #[derive(Clone)]
@@ -296,7 +307,17 @@ impl State {
         if let Some(f) = &mut self.fields {
             f.add(&cp.mask, &cp.dil, cp.r, q);
         }
-        self.placed.push(Placed { inst, cp: cp.clone(), q, esc });
+        self.placed.push(Placed { inst, cp: cp.clone(), q, esc, way: None });
+    }
+
+    fn place_exit(&mut self, inst: u32, cp: &Arc<CPart>, q: [u16; 3], exit: Exit) {
+        match exit {
+            Exit::Straight(esc) => self.place(inst, cp, q, esc),
+            Exit::Multi(way) => {
+                self.place(inst, cp, q, multistep::MULTI);
+                self.placed.last_mut().unwrap().way = Some(Arc::new(way));
+            }
+        }
     }
 
     /// Remove the placed part at position `pi` in the placement list.
@@ -451,6 +472,8 @@ struct Ctx {
     /// Set when the job uses the direct search: the longest X extent of any
     /// mask.
     direct: Option<usize>,
+    /// Most straight moves a part may need to leave (1 = straight exits only).
+    max_moves: u32,
 }
 
 impl Ctx {
@@ -580,8 +603,14 @@ fn distance_field(st: &State, zs: usize, dmax: u8) -> Vec<u8> {
     d
 }
 
+/// How a part leaves the build from where it is placed.
+enum Exit {
+    Straight(u8),
+    Multi(multistep::Way),
+}
+
 enum Found {
-    At(usize, [u16; 3], u8),
+    At(usize, [u16; 3], Exit),
     NoSpace,
     NotRemovable,
 }
@@ -592,19 +621,51 @@ struct Candidates {
     list: Vec<(f32, usize, u32, u8)>,
     /// Some free position was rejected because the part could not leave it.
     trapped: bool,
+    /// With multi-step exits: the best such position in each block the size
+    /// of the part, best first (score, orientation index, grid index).
+    trapped_sites: Vec<(f32, usize, u32)>,
 }
+
+/// The scored positions of one orientation: the best with a straight exit,
+/// whether any had none, and the best of those per block.
+type Scored = (Vec<(f32, usize, u32, u8)>, bool, Vec<(f32, usize, u32)>);
 
 /// Find the best position and orientation for a part among `cands`.
 /// `noise` = (seed, amplitude) perturbs the scores to diversify the search.
 fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>) -> Found {
     let c = candidates(st, cands, ctx, noise, ctx.keep_per_orientation, true);
     let g = st.g;
-    for (_, ci, gi, esc) in c.list {
+    let mut straight = None;
+    for (s, ci, gi, esc) in c.list {
         let gi = gi as usize;
         let q = [(gi % g[0]) as u16, ((gi / g[0]) % g[1]) as u16, (gi / (g[0] * g[1])) as u16];
         if st.free_exact(&cands[ci], q) {
-            return Found::At(ci, q, esc);
+            straight = Some((s, Found::At(ci, q, Exit::Straight(esc))));
+            break;
         }
+    }
+    // Positions that score better but have no straight exit: is there one in
+    // a few moves?
+    let bound = straight.as_ref().map_or(f32::INFINITY, |s| s.0);
+    let mut dead: HashMap<usize, HashSet<[u16; 3]>> = HashMap::new();
+    let mut searches = 0;
+    for (s, ci, gi) in c.trapped_sites {
+        if s >= bound || searches == multistep::MAX_SEARCHES {
+            break;
+        }
+        let gi = gi as usize;
+        let q = [(gi % g[0]) as u16, ((gi / g[0]) % g[1]) as u16, (gi / (g[0] * g[1])) as u16];
+        let dead = dead.entry(ci).or_default();
+        if dead.contains(&q) || !st.free_exact(&cands[ci], q) {
+            continue;
+        }
+        searches += 1;
+        if let Some(way) = multistep::search(st, &cands[ci], q, ctx.max_moves, dead) {
+            return Found::At(ci, q, Exit::Multi(way));
+        }
+    }
+    if let Some((_, found)) = straight {
+        return found;
     }
     if c.trapped {
         Found::NotRemovable
@@ -628,7 +689,7 @@ fn place_batch(st: &mut State, insts: &[u32], cands: &[Arc<CPart>], ctx: &Ctx, n
         }
         if let Some(max_dim) = ctx.direct {
             match find_direct(st, cands, ctx, noise, max_dim, &mut scans) {
-                Found::At(ci, q, esc) => st.place(insts[next], &cands[ci], q, esc),
+                Found::At(ci, q, exit) => st.place_exit(insts[next], &cands[ci], q, exit),
                 found => {
                     // no copy of this part can be placed any more
                     let reason = if matches!(found, Found::NotRemovable) { UnplacedReason::NotRemovable } else { UnplacedReason::NoSpace };
@@ -644,7 +705,7 @@ fn place_batch(st: &mut State, insts: &[u32], cands: &[Arc<CPart>], ctx: &Ctx, n
         let m = (insts.len() - next).min(max_batch.max(1));
         if m == 1 {
             match find_place(st, cands, ctx, noise) {
-                Found::At(ci, q, esc) => st.place(insts[next], &cands[ci], q, esc),
+                Found::At(ci, q, exit) => st.place_exit(insts[next], &cands[ci], q, exit),
                 Found::NoSpace => {
                     reasons.insert(insts[next], UnplacedReason::NoSpace);
                 }
@@ -659,6 +720,8 @@ fn place_batch(st: &mut State, insts: &[u32], cands: &[Arc<CPart>], ctx: &Ctx, n
         let c = candidates(st, cands, ctx, noise, keep, false);
         let mut placed_now = 0usize;
         let mut trapped = false;
+        let mut searches = 0;
+        let mut dead: HashMap<usize, HashSet<[u16; 3]>> = HashMap::new();
         for (_, ci, gi, _) in c.list {
             if placed_now == m {
                 break;
@@ -669,11 +732,22 @@ fn place_batch(st: &mut State, insts: &[u32], cands: &[Arc<CPart>], ctx: &Ctx, n
             if !st.free_exact(cp, q) {
                 continue;
             }
-            let Some(esc) = st.escape(cp, q) else {
-                trapped = true;
-                continue;
+            let exit = match st.escape(cp, q) {
+                Some(esc) => Exit::Straight(esc),
+                None => {
+                    trapped = true;
+                    let dead = dead.entry(ci).or_default();
+                    if ctx.max_moves < 2 || searches == multistep::MAX_SEARCHES || dead.contains(&q) {
+                        continue;
+                    }
+                    searches += 1;
+                    match multistep::search(st, cp, q, ctx.max_moves, dead) {
+                        Some(way) => Exit::Multi(way),
+                        None => continue,
+                    }
+                }
             };
-            st.place(insts[next], cp, q, esc);
+            st.place_exit(insts[next], cp, q, exit);
             next += 1;
             placed_now += 1;
         }
@@ -681,8 +755,8 @@ fn place_batch(st: &mut State, insts: &[u32], cands: &[Arc<CPart>], ctx: &Ctx, n
             // None of the batch candidates could be used. Fall back to the
             // careful single placement, which searches every free position.
             match find_place(st, cands, ctx, noise) {
-                Found::At(ci, q, esc) => {
-                    st.place(insts[next], &cands[ci], q, esc);
+                Found::At(ci, q, exit) => {
+                    st.place_exit(insts[next], &cands[ci], q, exit);
                     next += 1;
                 }
                 found => {
@@ -732,7 +806,7 @@ fn find_direct(st: &mut State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u
         .collect();
     let best = per.iter().enumerate().filter_map(|(ci, p)| p.map(|(s, gi, esc)| (s, ci, gi, esc))).min_by(|l, r| l.0.total_cmp(&r.0).then(l.1.cmp(&r.1)));
     match best {
-        Some((_, ci, gi, esc)) => Found::At(ci, [(gi % g[0]) as u16, ((gi / g[0]) % g[1]) as u16, (gi / (g[0] * g[1])) as u16], esc),
+        Some((_, ci, gi, esc)) => Found::At(ci, [(gi % g[0]) as u16, ((gi / g[0]) % g[1]) as u16, (gi / (g[0] * g[1])) as u16], Exit::Straight(esc)),
         None if scans.iter().any(|s| s.trapped) => Found::NotRemovable,
         None => Found::NoSpace,
     }
@@ -743,7 +817,7 @@ fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
     let htop = st.height();
     let fitting: Vec<usize> = (0..cands.len()).filter(|&i| (0..3).all(|a| cands[i].dims[a] <= g[a])).collect();
     if fitting.is_empty() {
-        return Candidates { list: Vec::new(), trapped: false };
+        return Candidates { list: Vec::new(), trapped: false, trapped_sites: Vec::new() };
     }
     let r = cands[fitting[0]].r;
     let pzmax = fitting.iter().map(|&i| cands[i].dims[2]).max().unwrap();
@@ -808,7 +882,7 @@ fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
     };
     // Pass 2: score the free positions of one orientation by proximity and
     // height, keeping the best few it can be removed from.
-    let score = |ci: usize, free: &[u64], bufs: &mut Bufs| -> (Vec<(f32, usize, u32, u8)>, bool) {
+    let score = |ci: usize, free: &[u64], bufs: &mut Bufs| -> Scored {
         let cp = &cands[ci];
         let p = cp.dims;
         let fm = ctx.mask_spec(cp, &fft, bufs);
@@ -821,6 +895,11 @@ fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
         let mut best: Vec<(f32, usize, u32, u8)> = Vec::new();
         let mut trapped = false;
         let mut worst = f32::INFINITY;
+        // Best position without a straight exit in each block (multi-step
+        // exits only; filled on the first such position).
+        let tb = [p[0].max(4), p[1].max(4), p[2].max(4)];
+        let nt = [xr / tb[0] + 1, yr / tb[1] + 1, zr / tb[2] + 1];
+        let mut sites: Vec<(f32, u32)> = Vec::new();
         if !check_escape {
             // Batch mode: the candidates will serve several copies, so they
             // must be distinct sites, not neighbouring shifts of one site.
@@ -853,7 +932,7 @@ fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
             best = site.into_iter().filter(|e| e.0.is_finite()).map(|e| (e.0, ci, e.1, u8::MAX)).collect();
             best.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.2.cmp(&r.2)));
             best.truncate(keep_n);
-            return (best, false);
+            return (best, false, Vec::new());
         }
         for z in 0..=zr {
             let zt = zterm(z + p[2]);
@@ -878,6 +957,15 @@ fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
                                 Some(e) => e,
                                 None => {
                                     trapped = true;
+                                    if ctx.max_moves > 1 {
+                                        if sites.is_empty() {
+                                            sites = vec![(f32::INFINITY, 0); nt[0] * nt[1] * nt[2]];
+                                        }
+                                        let e = &mut sites[((z / tb[2]) * nt[1] + y / tb[1]) * nt[0] + x / tb[0]];
+                                        if s < e.0 {
+                                            *e = (s, gi as u32);
+                                        }
+                                    }
                                     continue;
                                 }
                             }
@@ -896,17 +984,20 @@ fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
         }
         best.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.2.cmp(&r.2)));
         best.truncate(keep_n);
-        (best, trapped)
+        let mut sites: Vec<(f32, usize, u32)> = sites.into_iter().filter(|e| e.0.is_finite()).map(|(s, gi)| (s, ci, gi)).collect();
+        sites.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.2.cmp(&r.2)));
+        sites.truncate(4 * multistep::MAX_SEARCHES);
+        (best, trapped, sites)
     };
     let limit = ctx.proximity_orientations;
-    let per: Vec<(Vec<(f32, usize, u32, u8)>, bool)> = if limit == 0 || fitting.len() <= limit {
+    let per: Vec<Scored> = if limit == 0 || fitting.len() <= limit {
         fitting
             .par_iter()
             .map(|&ci| {
                 let mut bufs = ctx.take_bufs();
                 let out = match collide(ci, &mut bufs) {
                     Some((_, free)) => score(ci, &free, &mut bufs),
-                    None => (Vec::new(), false),
+                    None => (Vec::new(), false, Vec::new()),
                 };
                 ctx.give_bufs(bufs);
                 out
@@ -935,9 +1026,11 @@ fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
     };
 
     let trapped = per.iter().any(|p| p.1);
+    let mut trapped_sites: Vec<(f32, usize, u32)> = per.iter().flat_map(|p| p.2.iter().copied()).collect();
+    trapped_sites.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.1.cmp(&r.1)).then(l.2.cmp(&r.2)));
     let mut list: Vec<(f32, usize, u32, u8)> = per.into_iter().flat_map(|p| p.0).collect();
     list.sort_by(|l, r| l.0.total_cmp(&r.0).then(l.1.cmp(&r.1)).then(l.2.cmp(&r.2)));
-    Candidates { list, trapped }
+    Candidates { list, trapped, trapped_sites }
 }
 
 /// The objective, in the order of the brief (decision 3 for the third term).
@@ -1154,6 +1247,7 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
         proximity_orientations: params.tuning.proximity_orientations as usize,
         spectrum_cache_bytes: (params.tuning.spectrum_cache_mb as usize) << 20,
         direct: direct.then(|| cands.iter().flatten().map(|c| c.dims[0]).max().unwrap_or(0)),
+        max_moves: if params.tuning.multi_step_removal { params.tuning.multi_step_moves.max(1) } else { 1 },
     };
 
     // Largest first, within priority.
@@ -1426,10 +1520,12 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
 
     // ---- refinement and conversion to print voxels -----------------------------
     let t_refine = Instant::now();
+    let limits = multistep::drop_limits(&st.placed, geo.g);
     let items: Vec<crate::refine::RItem> = st
         .placed
         .iter()
-        .map(|p| {
+        .zip(limits)
+        .map(|(p, limit)| {
             let (part, copy) = prep.instances[p.inst as usize];
             crate::refine::RItem {
                 placement: Placement {
@@ -1443,6 +1539,7 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
                     ],
                 },
                 escape: p.esc,
+                floor: geo.origin + limit.map_or(0, |cells| (p.q[2] as i64 - cells as i64) * geo.k),
             }
         })
         .collect();

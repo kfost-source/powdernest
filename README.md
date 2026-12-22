@@ -105,7 +105,7 @@ A layout is only reported once the independent verifier has passed it:
 
 - **Containment:** every part is inside the build volume and the wall margin.
 - **Spacing:** every pair of parts satisfies the spacing rule at print-voxel resolution.
-- **Removability:** the parts can be taken out one at a time, each in a straight line along an axis. This is conservative: an arrangement that only comes apart by rotating a part is rejected.
+- **Removability:** the parts can be taken out one at a time, each in a straight line along an axis. With `--tune multi_step_removal=true`, a part may also need a few straight moves, for example sideways from under a lip and then up; the manifest lists them. This is conservative: an arrangement that only comes apart by rotating a part is rejected.
 - **Determinism:** the same parts, settings and seed give the same layout on the same machine when the run ends by convergence. A run cut off by the time budget or by Cancel is reproducible from its manifest.
 
 ## For developers

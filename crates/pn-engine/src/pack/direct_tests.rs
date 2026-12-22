@@ -40,7 +40,7 @@ fn plain(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>)
         }
     }
     match best {
-        Some((_, ci, q, esc)) => Found::At(ci, q, esc),
+        Some((_, ci, q, esc)) => Found::At(ci, q, Exit::Straight(esc)),
         None if trapped => Found::NotRemovable,
         None => Found::NoSpace,
     }
@@ -48,7 +48,7 @@ fn plain(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>)
 
 fn same(a: &Found, b: &Found) -> bool {
     match (a, b) {
-        (Found::At(c, q, e), Found::At(c2, q2, e2)) => (c, q, e) == (c2, q2, e2),
+        (Found::At(c, q, Exit::Straight(e)), Found::At(c2, q2, Exit::Straight(e2))) => (c, q, e) == (c2, q2, e2),
         (Found::NoSpace, Found::NoSpace) | (Found::NotRemovable, Found::NotRemovable) => true,
         _ => false,
     }
@@ -92,6 +92,7 @@ fn context(dmax: u8, gz: usize, direct: usize) -> Ctx {
     Ctx {
         geo: Geometry { k: 1, cell_nm: 1, origin: 0, g: [1; 3] },
         zcap: gz,
+        max_moves: 1,
         plans: Mutex::new(HashMap::new()),
         mask_specs: Mutex::new((0, HashMap::new())),
         bufs: Mutex::new(Vec::new()),
@@ -126,8 +127,8 @@ fn compare(seed: u64, g: [usize; 3], max: usize, elem: CoarseElement, dmax: u8, 
             let got = find_direct(&mut st, &cands, &ctx, noise, max, &mut scans);
             assert!(same(&want, &got), "seed {seed}, round {round}, copy {copy}");
             match got {
-                Found::At(ci, q, esc) => {
-                    st.place(round * 8 + copy, &cands[ci], q, esc);
+                Found::At(ci, q, exit) => {
+                    st.place_exit(round * 8 + copy, &cands[ci], q, exit);
                     placed += 1;
                 }
                 _ => {
@@ -183,7 +184,7 @@ fn the_fields_after_local_updates_equal_fields_built_afresh() {
         cp.shape = Some(Shape::new(&cp.mask, 2, 12));
         let cands = [Arc::new(cp)];
         if let Found::At(ci, q, esc) = find_direct(&mut st, &cands, &ctx, None, 9, &mut Vec::new()) {
-            st.place(i, &cands[ci], q, esc);
+            st.place_exit(i, &cands[ci], q, esc);
         }
         let mut fresh = Fields::build(g, &st.keep, &st.occ, 12, 9);
         fresh.changes = st.fields.as_ref().unwrap().changes.clone();

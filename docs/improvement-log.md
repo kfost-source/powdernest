@@ -238,6 +238,34 @@ What got worse, plainly: on the two held-out scenarios whose build height is fix
 
 The Stress scenario has no first-version measurement under the same conditions (the first version was never run on it). Its first run in this cycle took 1733 s and 6.28 GB; it now takes 502 s and 1.30 GB (single runs), against targets of 1800 s and 8 GB.
 
+## After the cycle: multi-step exits (`multi_step_removal`, off by default)
+
+Hypothesis: letting parts into pockets they can only leave by several straight moves lowers builds. Tuning jobs only, seed given, 0.1 mm voxels, 3 threads, one run each. Height in mm, CPU time in s. "Multi-step" is the number of parts the packer placed that way with at most 3 moves. "Control" has the switch off and `height_weight` changed from 12 to 12.05, which means nothing in itself and shows how far heights move by chance.
+
+| Job | Off | On | Control | Multi-step |
+|---|---|---|---|---|
+| adversarial, fill 0.04, seed 31 | 23.90 · 55 | 23.90 · 60 | | 0 of 53 |
+| adversarial, fill 0.04, seed 32 | 32.60 · 79 | 32.60 · 92 | | 3 of 70 |
+| adversarial, fill 0.04, seed 33 | 25.80 · 42 | 25.80 · 41 | | 0 of 33 |
+| adversarial, fill 0.04, seed 34 | 21.10 · 94 | 21.10 · 105 | | 4 of 80 |
+| adversarial, fill 0.08, seed 31 | 37.80 · 192 | 37.80 · 207 | | 23 of 124 |
+| adversarial, fill 0.08, seed 32 | 34.30 · 194 | 33.90 · 165 | 34.30 · 178 | 20 of 89 |
+| adversarial, fill 0.08, seed 33 | 25.80 · 54 | 25.80 · 57 | | 0 of 35 |
+| adversarial, fill 0.08, seed 34 | 36.20 · 142 | 35.90 · 127 | 35.20 · 123 | 17 of 97 |
+| mixed, fill 0.15, seed 31 | 33.10 · 171 | 33.10 · 161 | 33.10 · 145 | 17 of 120 |
+| mixed, fill 0.15, seed 32 | 42.70 · 321 | 42.80 · 335 | 42.30 · 366 | 40 of 246 |
+| mixed, fill 0.15, seed 33 | 49.70 · 544 | 49.30 · 590 | 49.20 · 495 | not counted |
+| mixed, fill 0.15, seed 34 | 54.40 · 750 | 53.40 · 727 | 54.40 · 680 | 109 of 418 |
+| tune-mixed | 41.20 · 470 | 40.90 · 354 | | 69 of 220 |
+| tune-large_with_filler | 37.70 · 51 | 37.70 · 49 | | 0 of 150 |
+| tune-many_small | 9.50 · 47 | 9.50 · 54 | | 2 of 300 |
+
+- **Generated jobs: no gain that can be told from chance.** Over the six jobs with a control the heights add up to 250.4 (off), 248.4 (on) and 248.5 (control). In every one of these layouts the verifier found an order with straight exits only, so the multi-step placements were not even needed to take the parts out.
+- **Allowing 5 moves instead of 3** changes little: 248.3 over the same six jobs.
+- **CPU time.** The spread between runs with the same layout is about 20% here, larger than any effect of the switch. Counted directly, the path searches took 0.3 s or less per job, of 47 to 750 s.
+- **A job made to need it.** A closed housing of 50 × 50 × 26 mm with a 20 mm window in its top, and blocks of 9 × 9 × 7 mm, on a 60 × 60 mm plate. Height off → on: 20 blocks 26 → 26, 24 blocks 31 → 26, 28 blocks 31 → 31, 32 blocks 32 → 31, 36 blocks 35 → 31, 40 blocks 35 → 35, 48 blocks 40 → 35. Six blocks go to the cavity's corners and need 2 or 3 moves. The gain comes in steps because it is a layer of blocks saved or not.
+- **Decision.** Kept, off by default.
+
 ## What the three tracks covered
 
 - **Capability.** Build height (iterations 7 to 10), parts placed inside the time budget (3 and 10), and failure hunting: the importer is fuzzed in its test suite (300 mutated files per format on every run; a 250,000-file soak found no crash), the pipeline tests sweep 10 µm and 100 µm voxels, tiny and oblong volumes, zero and 60-voxel gaps, all four presets including adversarial, and both rotation sets. Every failure found during the work became a regression test or a logged fix: the overlap on cell-aligned faces, parts left unplaced in removable-only pockets, and construction cut off at half the budget.
