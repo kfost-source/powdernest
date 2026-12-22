@@ -31,7 +31,15 @@ curl -LO https://github.com/kfost-source/powdernest/releases/download/v1.1.0/Pow
 curl -LO https://github.com/kfost-source/powdernest/releases/download/v1.1.0/PowderNest-1.1.0-macos-arm64.dmg
 ```
 
-The SHA-256 checksums of all files are in `SHA256SUMS` on the release page. Compare them with the checksum of your download:
+| File | Size in bytes | SHA-256 |
+|---|---|---|
+| `PowderNest-1.1.0-windows-x64.zip` | 7,713,517 | `e67fd41f6b8aa522042c58e569444a81eb2307ffe36d918c2ce32c3ef894dbb5` |
+| `PowderNest-Setup-1.1.0.exe` | 8,270,847 | `6a9d30f87e83362b1c23d3a9f6c80f2ba8c36041a95cee9484aa9a1d1d4b0d2c` |
+| `PowderNest-1.1.0-linux-x86_64.tar.gz` | 10,565,730 | `863f41557326a4cf0f420d0a5e0d65aed05b4a34ba68d6d75aec9c4ef8e1c01f` |
+| `PowderNest-1.1.0-macos-arm64.dmg` | 7,955,981 | `e52fa99bca567042a8c56468e613fb31895f127db2549665919966cbcb12300b` |
+| `PowderNest-1.1.0-macos-x86_64.dmg` | 9,176,224 | `9a09c0c728674f1cc4a5a2f6eb17790223408adc1c154de03543e34c25e8711e` |
+
+The same checksums are in `SHA256SUMS`, on the release page and at the top of this repository. Compare them with the checksum of your download:
 
 ```powershell
 # Windows

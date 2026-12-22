@@ -18,7 +18,9 @@ Four next steps from the list at the end of this document were tried, and Linux 
 - **Linux and macOS:** the program builds, passes its tests, installs and runs on Ubuntu 22.04 (x86-64) and macOS 15 (Apple Silicon and Intel), tested on GitHub's machines.
 - **Tests:** 201, all passing. Nothing in the verifier's known-answer tests was loosened.
 
-What 1.1.0 has **not** been tested on: Linux with a real graphics card, other Linux distributions or macOS versions, use by hand on Linux or macOS, and benchmarks on either. The Windows installer is installed and used by script on a fresh Windows Server 2025 machine, not on a fresh Windows 11.
+What 1.1.0 has **not** been tested on: Linux with a real graphics card, other Linux distributions or macOS versions, use by hand on Linux or macOS, and benchmarks on either. The Windows installer was not tested on a fresh Windows 11.
+
+**The published files were tested on fresh machines** before they became public: Windows Server 2025, Ubuntu 24.04, and macOS 15 on Apple Silicon and Intel. Each downloaded its files, matched the checksums, installed, passed the self-test, and nested, verified and replayed a job. On Windows the PATH held only the system folders; the desktop application ran its whole workflow without a graphics card, the uninstaller removed the program, and 1.1.0 installed over 1.0.0.
 
 ## What works
 
@@ -69,7 +71,7 @@ What this does **not** prove:
 
 ## What falls short of the brief
 
-1. **Clean-install test.** As above: not run in a clean environment.
+1. **Clean-install test.** As above: not run in a clean environment. *1.1.0: run on a fresh Windows Server 2025 machine, silently; not on Windows 11 and not with the installer's pages.*
 2. **Removability is conservative by design, and narrower than the design note proposed.** Only straight-line removal along an axis is certified. Arrangements that need a multi-step path or a rotation are never produced. The flood-fill fallback in the design note was not built. *1.1.0: the verifier certifies multi-step exits; the packer uses them only when asked.*
 3. **Refinement tightens gaps along Z only.** Lateral gaps keep the width the packing grid left. The *smallest* gap equals the request, but the typical lateral gap is wider than requested by up to about two packing cells. *1.1.0: refinement also closes sideways gaps.*
 4. **Orientation sets.** "None", 24 axis-aligned orientations and a 45° set are implemented. The 45° set is covered by tests but was not benchmarked.
