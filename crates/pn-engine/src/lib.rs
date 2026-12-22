@@ -9,6 +9,7 @@ pub mod bits;
 pub mod export;
 pub mod fft;
 pub mod gen;
+pub mod lateral;
 pub mod metrics;
 pub mod pack;
 pub mod pipeline;

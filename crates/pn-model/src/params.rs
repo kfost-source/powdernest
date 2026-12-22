@@ -96,6 +96,12 @@ pub struct SearchTuning {
     /// (0 = always refine down to single print voxels). Levels that are
     /// cheap to run are never skipped.
     pub refine_min_gain: f32,
+    /// Refinement may also move parts sideways, turn them and re-place the
+    /// highest ones, where that lowers the build.
+    pub lateral_refine: bool,
+    /// Rounds of lifting and re-placing the highest parts with some
+    /// neighbours during lateral refinement.
+    pub lateral_rounds: u32,
 }
 
 impl Default for SearchTuning {
@@ -123,6 +129,8 @@ impl Default for SearchTuning {
             restart_search: false,
             fit_work_to_budget: true,
             refine_min_gain: 0.002,
+            lateral_refine: false,
+            lateral_rounds: 60,
         }
     }
 }
@@ -155,6 +163,8 @@ impl SearchTuning {
             "restart_search" => self.restart_search = p(name, value)?,
             "fit_work_to_budget" => self.fit_work_to_budget = p(name, value)?,
             "refine_min_gain" => self.refine_min_gain = p(name, value)?,
+            "lateral_refine" => self.lateral_refine = p(name, value)?,
+            "lateral_rounds" => self.lateral_rounds = p(name, value)?,
             _ => return Err(format!("--tune: unknown name '{name}'")),
         }
         Ok(())

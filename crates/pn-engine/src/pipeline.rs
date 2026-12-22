@@ -233,7 +233,7 @@ pub fn estimate_memory(job: &Job, params: &Params, packer: PackerKind) -> u64 {
     let base = 3 * mesh_bytes + (768u64 << 20) + (256u64 << 20);
     match packer {
         PackerKind::BoundingBox => base,
-        PackerKind::TrueShape => base + crate::pack::estimate_grid_bytes(params),
+        PackerKind::TrueShape => base + crate::pack::estimate_grid_bytes(params) + if params.tuning.lateral_refine { crate::lateral::MEMORY_BYTES } else { 0 },
     }
 }
 
