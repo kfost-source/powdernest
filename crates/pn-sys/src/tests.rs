@@ -160,7 +160,7 @@ fn process_stats_track_cpu_and_memory() {
     black_box(burn(Duration::from_millis(200)));
     let b = process_stats();
     println!("{a:?}\n{b:?}");
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
         let d = b.cpu_time_s - a.cpu_time_s;
         assert!((0.1..2.0).contains(&d), "cpu time grew by {d} s");
         assert!(b.working_set_bytes > 0);
@@ -180,7 +180,8 @@ fn pinning() {
     })
     .join()
     .expect("pin thread");
-    assert_eq!(first, cfg!(windows));
+    // macOS has no thread affinity.
+    assert_eq!(first, cfg!(any(windows, target_os = "linux")));
     assert!(!bad);
     assert!(!empty);
 }
@@ -568,16 +569,34 @@ fn stub_fallback() {
 fn stub_proc_parsers() {
     let _g = serial();
     let status = "Name:\tcat\nVmHWM:\t    2048 kB\nVmRSS:\t    1024 kB\nRssAnon:\t     512 kB\n";
-    assert_eq!(crate::stub::kb_field(status, "VmRSS"), Some(1024 * 1024));
-    assert_eq!(crate::stub::kb_field(status, "VmHWM"), Some(2048 * 1024));
-    assert_eq!(crate::stub::kb_field(status, "RssAnon"), Some(512 * 1024));
-    assert_eq!(crate::stub::kb_field(status, "Vm"), None);
-    assert_eq!(crate::stub::kb_field("MemTotal:       16303428 kB\n", "MemTotal"), Some(16303428 * 1024));
+    assert_eq!(crate::parse::kb_field(status, "VmRSS"), Some(1024 * 1024));
+    assert_eq!(crate::parse::kb_field(status, "VmHWM"), Some(2048 * 1024));
+    assert_eq!(crate::parse::kb_field(status, "RssAnon"), Some(512 * 1024));
+    assert_eq!(crate::parse::kb_field(status, "Vm"), None);
+    assert_eq!(crate::parse::kb_field("MemTotal:       16303428 kB\n", "MemTotal"), Some(16303428 * 1024));
     // pid (comm with spaces and parens) state ppid ... utime=250 stime=50 ...
     let stat = "1234 (my (odd) app) S 1 1234 1234 0 -1 4194304 100 0 0 0 250 50 0 0 20 0 4 0 100 1000 200";
     assert_eq!(crate::stub::stat_cpu_seconds(stat), Some(3.0));
     assert_eq!(crate::stub::stat_cpu_seconds("garbage"), None);
     assert_eq!(crate::stub::stat_cpu_seconds(""), None);
+}
+
+#[test]
+fn linux_text_parsers() {
+    use crate::parse::{cpu_list, key_value, RaplDomain};
+    let _g = serial();
+    assert_eq!(cpu_list("0-3,8,10-11\n"), vec![0, 1, 2, 3, 8, 10, 11]);
+    assert_eq!(cpu_list("0\n"), vec![0]);
+    assert!(cpu_list("").is_empty() && cpu_list("5-2,x,-").is_empty());
+    let os = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n";
+    assert_eq!(key_value(os, "PRETTY_NAME", '=').as_deref(), Some("Ubuntu 24.04.1 LTS"));
+    let cpu = "processor\t: 0\nmodel name\t: Some CPU @ 3.00GHz\n";
+    assert_eq!(key_value(cpu, "model name", ':').as_deref(), Some("Some CPU @ 3.00GHz"));
+    assert_eq!(key_value(cpu, "Model", ':'), None);
+    // The counter wraps at 1000 uJ: 900 -> 100 is 200 uJ, not a huge value.
+    let mut z = RaplDomain::new(true, "energy_uj".into(), 1000);
+    assert!(z.package && z.path.ends_with("energy_uj"));
+    assert_eq!([500, 900, 100, 100, 350].map(|v| z.advance(v)), [0, 400, 600, 600, 850]);
 }
 
 // -------------------------------------------------------------- EMI parse ---

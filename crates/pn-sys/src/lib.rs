@@ -7,8 +7,9 @@
 //! the GPU has no energy counter) sleeps between samples and wakes at once
 //! when the meter is stopped.
 //!
-//! Platform support: Windows is the real implementation (`win`, `emi`, `pdh`,
-//! `nvml`, `dxgi`); everything else uses `stub`, which only relies on `std`.
+//! Platform support: Windows (`win`, `emi`, `pdh`, `nvml`, `dxgi`), Linux
+//! (`linux`, `nvml`) and macOS (`macos`) have their own implementations;
+//! anything else uses `stub`, which only relies on `std`.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +19,7 @@ mod meter;
 mod dxgi;
 #[cfg(windows)]
 mod emi;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod nvml;
 #[cfg(windows)]
 mod pdh;
@@ -27,11 +28,28 @@ mod win;
 #[cfg(windows)]
 use win as imp;
 
-// The stub is also compiled into Windows test builds so that it stays
-// type-checked and tested on the development machine.
-#[cfg(any(not(windows), test))]
+#[cfg(unix)]
+mod posix;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as imp;
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as imp;
+
+// Text parsers for the Linux probe and the stub; tested on every platform.
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
+mod parse;
+
+// The stub is also compiled into test builds so that it stays type-checked
+// and tested.
+#[cfg(any(not(any(windows, target_os = "linux", target_os = "macos")), test))]
 mod stub;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use stub as imp;
 
 #[cfg(test)]

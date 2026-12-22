@@ -3,3 +3,5 @@
 *.ico binary
 *.stl binary
 *.3mf binary
+*.sh text eol=lf
+installer/macos/Info.plist text eol=lf

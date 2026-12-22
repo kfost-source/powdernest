@@ -10,5 +10,10 @@ description = "PowderNest interactive 3D preview: an egui widget that renders pl
 eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts"] }
 bytemuck = { version = "1", features = ["derive"] }
 
+# Linux needs its window systems and file dialog backend named explicitly;
+# Windows and macOS have exactly one of each.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
+
 [dev-dependencies]
 png = "0.18"

@@ -16,12 +16,13 @@
 //! sampled power, which matched `nvidia-smi`.
 
 use std::ffi::{c_char, c_void, CStr};
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
 use crate::meter::{energy_counter_tracks_power, GpuCounter};
-use crate::win::Library;
+use crate::imp::Library;
 
 const NVML_SUCCESS: i32 = 0;
 /// NVML_DEVICE_NAME_V2_BUFFER_SIZE.
@@ -46,7 +47,7 @@ struct Memory {
 }
 
 pub(crate) struct Nvml {
-    /// Keeps nvml.dll loaded for as long as the function pointers exist.
+    /// Keeps the library loaded for as long as the function pointers exist.
     _lib: Library,
     get_name: FnName,
     get_memory: FnMemory,
@@ -66,6 +67,12 @@ pub(crate) fn get() -> Option<&'static Nvml> {
     NVML.get_or_init(load).as_ref()
 }
 
+#[cfg(not(windows))]
+fn load_library() -> Option<Library> {
+    Library::system("libnvidia-ml.so.1")
+}
+
+#[cfg(windows)]
 fn load_library() -> Option<Library> {
     if let Some(lib) = Library::system("nvml.dll") {
         return Some(lib);

@@ -1,12 +1,13 @@
-//! Fallback for platforms other than Windows. It uses `std` only: the core
+//! Fallback for platforms without a probe of their own. It uses `std` only: the core
 //! count comes from `available_parallelism`, and where a Linux-style `/proc`
 //! exists the memory and CPU-time figures are read from it. Everything else is
 //! reported as unknown (zero / empty), and no energy counter is offered, so
 //! `EnergyMeter` reports `CpuTimeProxy`.
 //!
-//! The module is also compiled into Windows test builds to keep it checked.
+//! The module is also compiled into test builds to keep it checked.
 
 use crate::meter::{CpuCounter, GpuCounter};
+use crate::parse::kb_field;
 use crate::{CpuInfo, ProcessStats, SystemInfo};
 
 /// Clock ticks per second of `/proc/<pid>/stat` (USER_HZ, 100 on Linux).
@@ -14,15 +15,6 @@ const USER_HZ: f64 = 100.0;
 
 fn read(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
-}
-
-/// Value of a `Key:   1234 kB` line (as in /proc/meminfo and /proc/self/status), in bytes.
-pub(crate) fn kb_field(text: &str, key: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
-        let rest = line.strip_prefix(key)?.strip_prefix(':')?;
-        let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-        kb.checked_mul(1024)
-    })
 }
 
 /// utime + stime of a `/proc/<pid>/stat` line, in seconds.
@@ -68,7 +60,7 @@ pub(crate) fn process_stats() -> ProcessStats {
     }
 }
 
-/// Thread pinning is not implemented off Windows.
+/// Thread pinning is not available here.
 pub(crate) fn pin_current_thread(_logical: &[usize]) -> bool {
     false
 }

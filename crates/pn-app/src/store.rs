@@ -1,5 +1,7 @@
 //! Settings and logs live in the user's profile, never in the install
-//! directory: `%LOCALAPPDATA%\PowderNest` on Windows.
+//! directory: `%LOCALAPPDATA%\PowderNest` on Windows,
+//! `~/Library/Application Support/PowderNest` on macOS and
+//! `$XDG_DATA_HOME/PowderNest` (default `~/.local/share/PowderNest`) on Linux.
 
 use pn_model::Params;
 use serde::{Deserialize, Serialize};
@@ -14,11 +16,16 @@ pub struct Settings {
 }
 
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("XDG_DATA_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
-        .unwrap_or_else(std::env::temp_dir);
+    // Relative paths are ignored, as the XDG specification requires.
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|h| h.join("Library").join("Application Support"))
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local").join("share")))
+    }
+    .unwrap_or_else(std::env::temp_dir);
     base.join("PowderNest")
 }
 
