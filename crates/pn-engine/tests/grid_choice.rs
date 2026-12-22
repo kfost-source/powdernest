@@ -16,6 +16,8 @@ fn params(build_mm: [f64; 3], adaptive: bool) -> Params {
     p.gap_diagonal_voxels = 10;
     p.time_budget_s = 600.0;
     p.tuning.packing_cells_target = 500_000;
+    p.tuning.local_update = false;
+    p.tuning.lateral_refine = false;
     p.tuning.adaptive_grid = adaptive;
     p.threads = Some(4);
     p
@@ -112,11 +114,18 @@ fn cancelling_during_the_attempt_returns_a_valid_partial_layout() {
 }
 
 #[test]
-fn records_written_before_the_switch_existed_still_load() {
-    let p = Params::from_profile(&PrinterProfile::builtin());
+fn records_written_before_the_switches_existed_replay_without_them() {
+    let mut p = Params::from_profile(&PrinterProfile::builtin());
+    assert!(p.tuning.adaptive_grid && p.tuning.local_update && p.tuning.local_all_jobs && p.tuning.lateral_refine);
     let mut v = serde_json::to_value(&p).unwrap();
     let t = v["tuning"].as_object_mut().unwrap();
-    assert!(t.remove("adaptive_grid").is_some() && t.remove("probe_cells_target").is_some());
+    for name in ["adaptive_grid", "probe_cells_target", "local_update", "local_all_jobs", "local_other_cells", "lateral_refine", "lateral_rounds", "multi_step_removal", "multi_step_moves"] {
+        assert!(t.remove(name).is_some(), "{name}");
+    }
+    p.tuning.adaptive_grid = false;
+    p.tuning.local_update = false;
+    p.tuning.local_all_jobs = false;
+    p.tuning.lateral_refine = false;
     assert_eq!(serde_json::from_value::<Params>(v).unwrap(), p);
     // Without the switch the metrics are written exactly as before.
     let m = serde_json::to_value(Metrics::default()).unwrap();

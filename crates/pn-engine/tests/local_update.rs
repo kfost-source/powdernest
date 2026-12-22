@@ -15,6 +15,10 @@ fn params(build: f64, threads: u32) -> Params {
     p.threads = Some(threads);
     p.seed = 31;
     p.tuning.packing_cells_target = 250_000;
+    // Only the direct search, and only for jobs of many small parts.
+    p.tuning.adaptive_grid = false;
+    p.tuning.lateral_refine = false;
+    p.tuning.local_all_jobs = false;
     p.tuning.local_update = true;
     p
 }
@@ -75,14 +79,20 @@ fn a_build_that_is_too_small_reports_the_parts_left_over() {
 }
 
 #[test]
-fn other_jobs_are_not_touched_by_the_switch() {
+fn other_jobs_are_touched_only_with_local_all_jobs() {
     let large = job(Preset::Mixed, 40, 40.0, (3.0, 12.0));
     let few = job(Preset::ManySmall, 60, 40.0, (1.5, 3.8));
     for job in [large, few] {
         let on = params(40.0, 4);
         let mut off = on.clone();
         off.tuning.local_update = false;
-        assert_eq!(run(&job, &on).layout, run(&job, &off).layout);
+        let off = run(&job, &off);
+        assert_eq!(run(&job, &on).layout, off.layout);
+        let mut all = on.clone();
+        all.tuning.local_all_jobs = true;
+        let all = run(&job, &all);
+        assert_ne!(all.layout, off.layout);
+        assert_eq!(all.metrics.parts_placed, job.instance_count());
     }
 }
 

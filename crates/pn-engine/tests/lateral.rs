@@ -16,6 +16,9 @@ fn params(voxel_um: u32, build_mm: [f64; 3], gaps: (u32, u32), margin: u32, seed
     p.time_budget_s = 600.0;
     p.tuning.max_rounds = Some(2);
     p.tuning.packing_cells_target = 100_000;
+    for name in ["adaptive_grid", "local_update", "lateral_refine"] {
+        p.tuning.set(name, "false").unwrap();
+    }
     p.threads = Some(4);
     p
 }
@@ -86,8 +89,8 @@ fn the_layout_does_not_depend_on_the_thread_count() {
 }
 
 #[test]
-fn the_switch_is_off_by_default_and_its_memory_is_declared() {
-    assert!(!SearchTuning::default().lateral_refine);
+fn the_switch_is_on_by_default_and_its_memory_is_declared() {
+    assert!(SearchTuning::default().lateral_refine);
     let p = params(100, [40.0; 3], (10, 10), 0, 1);
     let job = Job::default();
     let extra = estimate_memory(&job, &with(&p), PackerKind::TrueShape) - estimate_memory(&job, &p, PackerKind::TrueShape);

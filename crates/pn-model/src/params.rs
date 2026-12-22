@@ -33,7 +33,9 @@ pub enum PlacementMode {
 }
 
 /// Search controls that are not part of the brief's parameter table. They are
-/// recorded in the manifest so a run can be reproduced.
+/// recorded in the manifest so a run can be reproduced. The switches that
+/// version 1.0.0 did not have load as "off" when a record lacks them, because
+/// that is how such a record's run was made; new runs start from `default()`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchTuning {
@@ -97,12 +99,16 @@ pub struct SearchTuning {
     /// cheap to run are never skipped.
     pub refine_min_gain: f32,
     /// Also place parts where they can only leave by several straight moves,
-    /// not just where one straight move takes them out.
+    /// not just where one straight move takes them out. Uses the transform
+    /// search (the direct search looks for straight exits only) and leaves
+    /// out lateral refinement where a part needs such an exit.
+    #[serde(default)]
     pub multi_step_removal: bool,
     /// Most straight moves such a part may need, including the last one.
     pub multi_step_moves: u32,
     /// Refinement may also move parts sideways, turn them and re-place the
     /// highest ones, where that lowers the build.
+    #[serde(default)]
     pub lateral_refine: bool,
     /// Rounds of lifting and re-placing the highest parts with some
     /// neighbours during lateral refinement.
@@ -110,25 +116,31 @@ pub struct SearchTuning {
     /// Choose the packing grid per job: try a coarse grid first and keep its
     /// layout if every part is placed and the build is as low as the
     /// tallest part allows; otherwise pack on the planned grid.
+    #[serde(default)]
     pub adaptive_grid: bool,
     /// Target number of packing cells for that first, coarse grid.
     pub probe_cells_target: u64,
-    /// Jobs made of many small parts only: search the packing grid with
-    /// direct bit tests around the parts instead of transforms of the whole
-    /// build, one evaluation per copy. Other jobs are not affected.
+    /// Search the packing grid with direct bit tests around the parts instead
+    /// of transforms of the whole build, one evaluation per copy.
     #[serde(default)]
     pub local_update: bool,
-    /// `local_update` applies when no part is larger than this fraction of
-    /// the smallest build extent.
+    /// A job counts as one of many small parts when no part is larger than
+    /// this fraction of the smallest build extent …
     #[serde(default = "default_local_max_size")]
     pub local_max_size: f32,
-    /// `local_update` applies from this many part instances on.
+    /// … and it has at least this many part instances.
     #[serde(default = "default_local_min_parts")]
     pub local_min_parts: u32,
-    /// With `local_update`, use up to this many times
-    /// `packing_cells_target` cells.
+    /// For jobs of many small parts, `local_update` uses up to this many
+    /// times `packing_cells_target` cells.
     #[serde(default = "default_local_cells")]
     pub local_cells: f32,
+    /// `local_update` also applies to all other jobs …
+    #[serde(default)]
+    pub local_all_jobs: bool,
+    /// … with up to this many times `packing_cells_target` cells.
+    #[serde(default = "default_local_other_cells")]
+    pub local_other_cells: f32,
 }
 
 fn default_local_min_parts() -> u32 {
@@ -137,6 +149,10 @@ fn default_local_min_parts() -> u32 {
 
 fn default_local_cells() -> f32 {
     16.0
+}
+
+fn default_local_other_cells() -> f32 {
+    4.0
 }
 
 fn default_local_max_size() -> f32 {
@@ -170,14 +186,16 @@ impl Default for SearchTuning {
             refine_min_gain: 0.002,
             multi_step_removal: false,
             multi_step_moves: 3,
-            lateral_refine: false,
+            lateral_refine: true,
             lateral_rounds: 60,
-            adaptive_grid: false,
+            adaptive_grid: true,
             probe_cells_target: 1_000_000,
-            local_update: false,
+            local_update: true,
             local_max_size: default_local_max_size(),
             local_min_parts: default_local_min_parts(),
             local_cells: default_local_cells(),
+            local_all_jobs: true,
+            local_other_cells: default_local_other_cells(),
         }
     }
 }
@@ -219,6 +237,8 @@ impl SearchTuning {
             "local_update" => self.local_update = p(name, value)?,
             "local_min_parts" => self.local_min_parts = p(name, value)?,
             "local_cells" => self.local_cells = p(name, value)?,
+            "local_all_jobs" => self.local_all_jobs = p(name, value)?,
+            "local_other_cells" => self.local_other_cells = p(name, value)?,
             "local_max_size" => self.local_max_size = p(name, value)?,
             _ => return Err(format!("--tune: unknown name '{name}'")),
         }

@@ -64,10 +64,11 @@ fn fill_below_floor(prep: &Prepared, floor: i64) -> f64 {
     }
 }
 
-/// No layout this engine has produced fills more than about 47% of its
-/// build. A job that would have to fill more than this below its height
-/// floor is packed on the planned grid at once.
-const HOPELESS_FILL: f64 = 0.5;
+/// A job that would have to fill more than this share of the space below its
+/// height floor is packed on the planned grid at once. In the benchmark no
+/// coarse attempt succeeded above 33%. A wrong guess here costs time only,
+/// never height.
+const HOPELESS_FILL: f64 = 0.4;
 
 /// The coarse attempt uses at most this fraction of the planned cells.
 const LEAST_SAVING: u64 = 4;
@@ -89,7 +90,7 @@ pub fn run(prep: &Prepared, ctl: &Control, planned: &Params) -> PackResult {
     let skip = if cells(&coarse) > cells(&fine) / LEAST_SAVING {
         Some("planned grid: it is already coarse".to_string())
     } else if fill > HOPELESS_FILL {
-        Some(format!("planned grid: at the lowest possible height the parts would fill {:.0}% of the build, more than a layout can reach", fill * 100.0))
+        Some(format!("planned grid: at the lowest possible height the parts would fill {:.0}% of the build, more than a coarse grid achieves", fill * 100.0))
     } else {
         None
     };

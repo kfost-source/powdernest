@@ -1,4 +1,4 @@
-//! Moves in any direction for refinement (`lateral_refine`, off by default).
+//! Moves in any direction for refinement (`lateral_refine`).
 //!
 //! The Z slides of `refine.rs` stop at the first contact below a part and
 //! never touch a part that leaves sideways. This stage runs after them on the

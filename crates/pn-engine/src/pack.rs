@@ -1119,7 +1119,16 @@ fn plan_work(prep: &Prepared) -> Params {
 
 /// Is this a job of many small parts, for which the direct search is used?
 fn use_direct(job: &Job, params: &Params) -> bool {
-    if !params.tuning.local_update || job.instance_count() < params.tuning.local_min_parts as usize {
+    let t = &params.tuning;
+    // The direct search looks for straight exits only.
+    let multi_step = t.multi_step_removal && t.multi_step_moves > 1;
+    t.local_update && !multi_step && (t.local_all_jobs || many_small_parts(job, params))
+}
+
+/// Is this a job of many parts that are all small against the build? Such
+/// jobs gain from a much finer packing grid.
+fn many_small_parts(job: &Job, params: &Params) -> bool {
+    if job.instance_count() < params.tuning.local_min_parts as usize {
         return false;
     }
     let grid = params.grid();
@@ -1157,7 +1166,8 @@ fn plan_direct(job: &Job, params: &Params) -> Params {
     let gap = params.gap_linear_voxels.max(params.gap_diagonal_voxels) as i64;
     let k_min = ((gap + DIRECT_CELLS_PER_GAP - 1) / DIRECT_CELLS_PER_GAP).max(1);
     let usable: f64 = params.grid().dims.iter().map(|d| (*d as i64 - 2 * params.wall_margin_voxels as i64) as f64 / k_min as f64).product();
-    let mut target = ((plain as f64 * params.tuning.local_cells as f64).min(DIRECT_MAX_CELLS).min(usable) as u64).max(plain);
+    let finer = if many_small_parts(job, params) { params.tuning.local_cells } else { params.tuning.local_other_cells };
+    let mut target = ((plain as f64 * finer as f64).min(DIRECT_MAX_CELLS).min(usable) as u64).max(plain);
     let mut k = set(&mut p, target);
     if !params.tuning.fit_work_to_budget {
         return p;

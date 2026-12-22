@@ -194,6 +194,8 @@ impl App {
         if let Some(p) = settings.params {
             if p.validate(&profile).is_empty() {
                 params = p;
+                // Not editable here, so always those of this version.
+                params.tuning = Default::default();
             }
         }
         let mut view = Viewport::new(cc);
