@@ -1,5 +1,41 @@
 # Benchmark report
 
+Two versions are reported here: 1.1.0, the current source, and below it 1.0.0, the published version.
+
+## Version 1.1.0
+
+Version 1.1.0 has not been published. These runs used the program built from the source, not an installed package, on the same machine as the 1.0.0 report below. Each cell is the median of three runs, one at a time, each started only when everything else on the machine used less than 6% of the processor. Energy is measured for the whole machine and includes idle power.
+
+"Before" is the 1.0.0 search, "after" is 1.1.0 with its default settings. The program version, 1.0.0 against 1.1.0, is the only thing that differs; parts, seeds, gaps and time budgets are the same.
+
+| Job | Parts placed | Build height | Change | Time | Energy | Peak memory |
+|---|---|---|---|---|---|---|
+| small | 30 → 30 of 30 | 16.50 → 16.50 mm | same | 9.8 → 2.1 s | 610 → 77 J | 0.78 → 0.11 GB |
+| reference | 200 → 200 of 200 | 80.15 → 75.35 mm | -6.0% | 65.7 → 39.0 s | 3740 → 1840 J | 0.89 → 0.66 GB |
+| stress | 500 → 500 of 500 | 208.13 → 182.10 mm | -12.5% | 489.8 → 495.8 s | 24644 → 22589 J | 1.31 → 1.23 GB |
+| preset-many_small | 500 → 500 of 500 | 14.90 → 13.20 mm | -11.4% | 18.2 → 10.5 s | 946 → 441 J | 0.56 → 0.25 GB |
+| preset-mixed | 233 → 233 of 233 | 46.00 → 43.10 mm | -6.3% | 25.8 → 14.1 s | 1417 → 696 J | 0.62 → 0.44 GB |
+| preset-large_with_filler | 250 → 250 of 250 | 61.30 → 61.30 mm | same | 6.3 → 1.3 s | 356 → 40 J | 0.70 → 0.10 GB |
+| preset-adversarial | 17 → 17 of 17 | 42.00 → 42.00 mm | same | 4.4 → 3.0 s | 181 → 108 J | 0.63 → 0.14 GB |
+| held-many_small | 300 → 300 of 300 | 9.00 → 8.20 mm | -8.9% | 18.2 → 5.6 s | 1007 → 204 J | 0.73 → 0.10 GB |
+| held-mixed | 382 → 382 of 382 | 49.50 → 48.40 mm | -2.2% | 70.4 → 20.8 s | 4084 → 1040 J | 1.16 → 0.51 GB |
+| held-large_with_filler | 150 → 150 of 150 | 20.60 → 20.60 mm | same | 7.0 → 0.7 s | 395 → 16 J | 0.91 → 0.07 GB |
+| held-adversarial | 32 → 32 of 32 | 32.20 → 32.20 mm | same | 12.8 → 3.1 s | 785 → 138 J | 0.99 → 0.12 GB |
+| held-thousands | 3000 → 3000 of 3000 | 71.70 → 67.00 mm | -6.6% | 193.7 → 33.3 s | 10241 → 1609 J | 1.16 → 1.16 GB |
+| held-ten-thousand | 2419 → 3727 of 10000 | 149.80 → 150.00 mm | +0.1% | 524.6 → 88.4 s | 27487 → 4625 J | 0.84 → 1.20 GB |
+
+- All 78 runs behind this table passed the independent verifier with nothing withdrawn, and the three runs of each cell gave the identical layout. The one exception is the 1.0.0 search on `held-ten-thousand`, which ran into its time budget and placed 2408 or 2419 parts.
+- No job came out higher. The last row shows 0.2 mm more height because that job fills the whole volume: 54% more parts fit.
+- The jobs whose height did not change (small, large parts with filler, adversarial) were already as low as their tallest part allows. They only got faster.
+- **Stress gains height, not time.** Packing and refinement fell from 333 to 142 seconds, but the final check rose from about 155 to 353 seconds. The check itself is the same; the layout is harder to check, because many more surfaces now lie right at the required gap and need the exact test. Reference shows the same effect on a smaller scale (about 9 to 20 seconds).
+- All three targets are still met: small 2.1 s and 0.11 GB (60 s, 2 GB), reference 39.0 s and 0.66 GB (600 s, 6 GB), stress 495.8 s and 1.23 GB (1800 s, 8 GB).
+- The smallest gap equals the requested 20 voxels in every job but Stress, where it is 24 voxels (0.240 mm instead of 0.200 mm).
+- The `held-` jobs were never used to choose a setting. Results for 24 further jobs, and for each change on its own, are in `docs/improvement-log.md`. Every run is in `docs/bench/engine-1.1.0.jsonl` (`base` and `old` are the 1.0.0 search, `new` is 1.1.0).
+
+These figures are for Windows. On Linux and macOS the test suite, the packages and the installed copy were tested, but no benchmark was run.
+
+## Version 1.0.0
+
 PowderNest 1.0.0, run from the **installed package** (`%LOCALAPPDATA%\Programs\PowderNest\pnest.exe`, installed by `PowderNest-Setup-1.0.0.exe`) with the PATH reduced to the Windows directories:
 
 ```
@@ -12,7 +48,7 @@ Machine: Intel Core Ultra 5 225F (6 performance + 4 efficiency cores), 15.5 GB R
 
 All 42 runs passed the independent verifier with nothing withdrawn, and the three runs of each cell produced the identical layout.
 
-## The three scenarios against their targets
+### The three scenarios against their targets
 
 | Scenario | Time to a verified layout | Target | Peak memory | Target | Met |
 |---|---|---|---|---|---|
@@ -28,7 +64,7 @@ All 42 runs passed the independent verifier with nothing withdrawn, and the thre
 
 All three targets are met. Time covers generation and import through verification.
 
-## True-shape packer against the bounding-box baseline
+### True-shape packer against the bounding-box baseline
 
 | Scenario | Build height, true-shape | Build height, baseline | Difference | Density, true-shape | Density, baseline |
 |---|---|---|---|---|---|
@@ -47,7 +83,7 @@ Reading the comparison:
 - On many small parts the gain is small because the gap (2 mm at 100 µm voxels) is as large as the parts.
 - The baseline is always far cheaper to run. It is in the suite as a yardstick, not as a recommendation.
 
-## Full table
+### Full table
 
 | Scenario | Packer | Placed | Height mm | Density % | Wall s | CPU s | Peak GB | Energy J | Net J | Stop | Verified |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -68,11 +104,11 @@ Reading the comparison:
 
 Columns: wall-clock time, CPU time summed across cores, peak working set, total and net energy, why the search stopped, and how many of the runs passed the verifier.
 
-## Smallest achieved gaps
+### Smallest achieved gaps
 
 In every true-shape run, on all seven scenarios, the smallest linear and diagonal gaps measured by the verifier equal the requested 20 voxels exactly (2.000 mm at 100 µm, 1.000 mm at 50 µm, 0.200 mm at 10 µm). Per-run values are in `docs/bench/final-installed.jsonl`.
 
-## What this report does not show
+### What this report does not show
 
 - Each scenario is one seed. Layout quality varies by a few percent from job to job; the improvement log's screens average over several seeds for that reason.
 - The stress scenario's 500 parts fill about 27% of the build volume. A job that fills the volume to its limit will leave parts unplaced and was not benchmarked here.

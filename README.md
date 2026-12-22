@@ -29,7 +29,7 @@ curl.exe -L -O https://github.com/kfost-source/powdernest/releases/download/v1.0
 
 With Git Bash or on Linux, put `SHA256SUMS` next to the downloads and run `sha256sum -c SHA256SUMS`.
 
-These values identify the published 1.0.0 files. An installer you build yourself from this source works the same but has a different checksum.
+These values identify the published 1.0.0 files. The source in this repository is version 1.1.0, which has not been published as a download: it nests faster and usually lower than 1.0.0 (see [the benchmark report](docs/benchmark-report.md)) and also runs on Linux and macOS. An installer you build yourself has a different checksum.
 
 ### Install on Windows
 
@@ -108,6 +108,10 @@ A layout is only reported once the independent verifier has passed it:
 - **Removability:** the parts can be taken out one at a time, each in a straight line along an axis. With `--tune multi_step_removal=true`, a part may also need a few straight moves, for example sideways from under a lip and then up; the manifest lists them. This is conservative: an arrangement that only comes apart by rotating a part is rejected.
 - **Determinism:** the same parts, settings and seed give the same layout on the same machine when the run ends by convergence. A run cut off by the time budget or by Cancel is reproducible from its manifest.
 
+### Jobs saved with version 1.0.0
+
+Manifests written by 1.0.0 can still be verified and replayed: they are replayed with the search 1.0.0 used, not the newer one. Nesting the same parts again as a new job uses the new search and gives a different layout.
+
 ## For developers
 
 ### Layout of the repository
@@ -175,6 +179,17 @@ powershell -ExecutionPolicy Bypass -File tools\make-zip.ps1
 The README text is in `installer/README-download.md`.
 
 The script also writes `dist\SHA256SUMS` with the checksums of the zip and the installer. Packing the same installer again gives the same zip, byte for byte. When a new version is published, copy that file over `SHA256SUMS` at the top of the repository and update the table under **Download and verify**.
+
+### Search switches
+
+Four parts of the search can be switched on and off with `--tune name=value` on `pnest nest` and `pnest bench`. They are recorded in the manifest.
+
+| Switch | Default | What it does |
+|---|---|---|
+| `adaptive_grid` | on | Tries a coarse packing grid first when the parts leave the build mostly empty, and stops there if no finer grid could lower it |
+| `local_update` | on | Searches positions directly on bit masks instead of with Fourier transforms; `local_all_jobs=false` limits it to jobs of many small parts |
+| `lateral_refine` | on | Closes sideways gaps to the requested width after packing, then lets parts drop further |
+| `multi_step_removal` | off | Lets a part leave by up to three straight moves instead of one. Turns the direct search off |
 
 ### Tests
 
