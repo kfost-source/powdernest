@@ -19,10 +19,10 @@ pub const EXPECT_GENERATOR: u64 = 0x77e8_4882_a010_2bc9;
 pub const EXPECT_MESHES: u64 = 0x4676_910a_34f4_c802;
 pub const EXPECT_VOXELS: u64 = 0x7753_e523_3c08_6b50;
 /// Build height of the reference layout, in voxels.
-pub const EXPECT_HEIGHT_VOXELS: i64 = 110;
-/// Allowance for CPUs whose FFT rounds differently: one packing cell.
+pub const EXPECT_HEIGHT_VOXELS: i64 = 94;
+/// Allowance for CPUs whose floating point rounds differently: one packing cell.
 pub const HEIGHT_TOLERANCE_VOXELS: i64 = 4;
-pub const EXPECT_LAYOUT: u64 = 0xb256_94cd_aa59_2887;
+pub const EXPECT_LAYOUT: u64 = 0x8791_3376_2e13_cd4c;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Check {

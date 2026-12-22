@@ -1,0 +1,139 @@
+# Builds, tests and packages PowderNest on Linux and macOS, then installs the
+# package on the runner and uses the installed copy. The packages are kept as
+# artifacts of the run. For a version tag they are also put into a draft
+# release, which nobody else sees until it is published by hand.
+name: Linux and macOS
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platforms-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported Ubuntu runner, so the binaries also start on
+          # distributions with an older C library than the newest one.
+          - { name: linux-x86_64, runner: ubuntu-22.04 }
+          - { name: macos-arm64, runner: macos-15 }
+          - { name: macos-x86_64, runner: macos-15-intel }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Software Vulkan driver and virtual screen (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers xvfb libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 desktop-file-utils
+
+      - name: Test
+        run: cargo test --release --locked --workspace
+
+      - name: Package
+        run: ./build.sh --skip-tests
+
+      - name: Install the package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -C "$RUNNER_TEMP/unpacked" -xzf dist/PowderNest-*-linux-*.tar.gz
+          "$RUNNER_TEMP"/unpacked/PowderNest-*/install.sh
+          desktop-file-validate ~/.local/share/applications/powdernest.desktop
+          ldd ~/.local/lib/powdernest/PowderNest ~/.local/lib/powdernest/pnest
+          echo "PN_BIN=$HOME/.local/bin" >> "$GITHUB_ENV"
+
+      - name: Install the package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/dmg" dist/PowderNest-*.dmg
+          cp -R "$RUNNER_TEMP/dmg/PowderNest.app" /Applications/
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          codesign --verify --strict --deep /Applications/PowderNest.app
+          otool -L /Applications/PowderNest.app/Contents/MacOS/PowderNest
+          echo "PN_BIN=/Applications/PowderNest.app/Contents/MacOS" >> "$GITHUB_ENV"
+
+      - name: Installed command line
+        run: |
+          "$PN_BIN/pnest" info
+          "$PN_BIN/pnest" selftest
+          "$PN_BIN/pnest" nest --random mixed --count 30 --build 100 --voxel 100 --seed 1 --time 300 --out "$RUNNER_TEMP/job" --name ci --quiet
+          "$PN_BIN/pnest" verify "$RUNNER_TEMP"/job/*.json
+          "$PN_BIN/pnest" replay "$RUNNER_TEMP"/job/*.json
+
+      - name: Installed desktop application, whole workflow
+        run: |
+          case "$RUNNER_OS" in
+            Linux) xvfb-run -a -s "-screen 0 1920x1080x24" "$PN_BIN/PowderNest" --walkthrough "$RUNNER_TEMP/walk" ;;
+            macOS) "$PN_BIN/PowderNest" --walkthrough "$RUNNER_TEMP/walk" ;;
+          esac
+          ls -l "$RUNNER_TEMP/walk"
+          # Every step of the walkthrough leaves a picture; "06-nesting" is only
+          # taken when the run is slow enough to be caught in progress.
+          for n in 01 02 03 04 05 07 08 09 10 11 12 13; do ls "$RUNNER_TEMP"/walk/$n-*.png; done
+          test ! -e "$RUNNER_TEMP/walk/06-nest-failed.png"
+          "$PN_BIN/pnest" verify "$RUNNER_TEMP"/walk/export/*.json
+        timeout-minutes: 10
+
+      - name: Uninstall (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ~/.local/lib/powdernest/uninstall.sh --remove-data
+          test ! -e ~/.local/lib/powdernest
+          test ! -e ~/.local/bin/pnest
+          test ! -e ~/.local/share/applications/powdernest.desktop
+          test ! -e ~/.local/share/PowderNest
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.dmg
+            ${{ runner.temp }}/walk
+          if-no-files-found: ignore
+
+  draft-release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          grep -qx "version = \"$version\"" Cargo.toml
+          mkdir files
+          find artifacts -name "PowderNest-$version-*.tar.gz" -exec cp {} files/ \;
+          find artifacts -name "PowderNest-$version-*.dmg" -exec cp {} files/ \;
+          cd files
+          test "$(ls | wc -l)" = 3
+          for f in *; do echo "::notice title=SHA-256::$(sha256sum -b "$f") $(wc -c < "$f") bytes"; done
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "PowderNest $version" --notes-file "../docs/releases/$version.md" *

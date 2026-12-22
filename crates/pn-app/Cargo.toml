@@ -22,3 +22,9 @@ rfd = { version = "0.15", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 png = "0.18"
+
+# Linux needs its window systems and file dialog backend named explicitly;
+# Windows and macOS have exactly one of each.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }

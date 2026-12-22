@@ -18,7 +18,7 @@ USAGE
   pnest replay MANIFEST               nest again from a manifest and compare with its layout
   pnest generate [options]            write random parts to disk (--preset, --count, --seed, --build, --out, --format stl|3mf)
   pnest bench [--set S] [--repeat N] [--out DIR] [--label L]
-                                      run benchmark scenarios (sets: small, reference, stress, scenarios, presets, tuning, heldout, all)
+                                      run benchmark scenarios (sets: small, reference, stress, scenarios, presets, tuning, heldout, thousands-tuning, thousands, all)
   pnest selftest [--json]             generate, nest, verify and export a small seeded job and compare with the expected result
   pnest info                          show the detected hardware and defaults
   pnest help
@@ -360,7 +360,20 @@ pub fn print_summary(out: &pn_engine::NestOutcome, job: &Job) {
     for v in out.verify.violations.iter().take(10) {
         println!("                  {}: {}", v.check, v.message);
     }
+    let multi: Vec<_> = out.verify.removal_order.iter().filter(|s| !s.waypoints.is_empty()).collect();
+    if let Some(most) = multi.iter().map(|s| s.moves()).max() {
+        println!("Unpacking         {} part(s) need more than one straight move to come out, at most {most} (see removal_order in the manifest):", multi.len());
+        for s in multi.iter().take(12) {
+            println!("                  {} copy {}: {} moves", job.parts[s.part as usize].name, s.copy + 1, s.moves());
+        }
+        if multi.len() > 12 {
+            println!("                  … and {} more", multi.len() - 12);
+        }
+    }
     println!("Search            {} round(s), {}", m.search_rounds, out.stop_reason.describe());
+    if let Some(g) = &m.packing_grid {
+        println!("Packing grid      {:.2} mm cells, {}", out.grid.vox_to_mm(g.cell_voxels), g.reason);
+    }
     println!(
         "Time              {:.2} s total (prepare {:.2}, pack {:.2}, refine {:.2}, verify {:.2})",
         m.seconds.total, m.seconds.prepare, m.seconds.pack, m.seconds.refine, m.seconds.verify

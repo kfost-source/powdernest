@@ -1,0 +1,143 @@
+# Downloads the files of a release onto fresh machines, compares them with
+# SHA256SUMS, installs them and uses the installed copy. Runs when a release
+# is published, and by hand for a draft (give its tag).
+name: Check downloads
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the release to check
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: write # a draft release is only visible with write access; nothing is written
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, runner: windows-2025, file: "*windows-x64.zip" }
+          - { name: linux-x86_64, runner: ubuntu-24.04, file: "*linux-x86_64.tar.gz" }
+          - { name: macos-arm64, runner: macos-15, file: "*macos-arm64.dmg" }
+          - { name: macos-x86_64, runner: macos-15-intel, file: "*macos-x86_64.dmg" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download and compare checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          mkdir dl && cd dl
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --pattern "${{ matrix.file }}"
+          if [ "$RUNNER_OS" = Windows ]; then gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*Setup*.exe"; fi
+          ls -l
+          for f in PowderNest-*; do
+            want=$(tr -d '\r' < SHA256SUMS | awk -v f="$f" '{ n = $2; sub(/^\*/, "", n); if (n == f) print $1 }')
+            if command -v sha256sum > /dev/null; then got=$(sha256sum "$f" | cut -c1-64); else got=$(shasum -a 256 "$f" | cut -c1-64); fi
+            echo "$f $got"
+            test -n "$want" && test "$got" = "$want"
+          done
+
+      - name: Install (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Expand-Archive (Get-Item dl\*.zip) -DestinationPath zip
+          Get-ChildItem zip
+          $setup = Get-Item zip\PowderNest-Setup-*.exe
+          if ((Get-FileHash $setup).Hash -ne (Get-FileHash dl\PowderNest-Setup-*.exe).Hash) { throw 'The installer in the zip differs from the one on its own' }
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "The installer ended with $($p.ExitCode)" }
+          Get-ChildItem "$env:LOCALAPPDATA\Programs\PowderNest"
+          "PN_BIN=$env:LOCALAPPDATA\Programs\PowderNest" >> $env:GITHUB_ENV
+
+      - name: Install (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir unpacked && tar -C unpacked -xzf dl/*.tar.gz && unpacked/PowderNest-*/install.sh
+          echo "PN_BIN=$HOME/.local/bin" >> "$GITHUB_ENV"
+
+      - name: Install (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/dmg" dl/*.dmg
+          cp -R "$RUNNER_TEMP/dmg/PowderNest.app" /Applications/
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          echo "PN_BIN=/Applications/PowderNest.app/Contents/MacOS" >> "$GITHUB_ENV"
+
+      # Only the system folders on the PATH, so that a library that happens to
+      # be on the test machine cannot hide a missing one.
+      - name: Use the installed copy (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $pnest = "$env:PN_BIN\pnest.exe"
+          & $pnest info; if ($LASTEXITCODE) { throw 'info failed' }
+          & $pnest selftest; if ($LASTEXITCODE) { throw 'self-test failed' }
+          & $pnest nest --random mixed --count 30 --build 100 --voxel 100 --seed 1 --time 300 --out job --name ci --quiet; if ($LASTEXITCODE) { throw 'nest failed' }
+          $manifest = (Get-Item job\*.json).FullName
+          & $pnest verify $manifest; if ($LASTEXITCODE) { throw 'verify failed' }
+          & $pnest replay $manifest; if ($LASTEXITCODE) { throw 'replay failed' }
+
+      - name: Use the installed copy (Linux and macOS)
+        if: runner.os != 'Windows'
+        run: |
+          "$PN_BIN/pnest" info
+          "$PN_BIN/pnest" selftest
+          "$PN_BIN/pnest" nest --random mixed --count 30 --build 100 --voxel 100 --seed 1 --time 300 --out job --name ci --quiet
+          "$PN_BIN/pnest" verify job/*.json
+          "$PN_BIN/pnest" replay job/*.json
+
+      # The machine has no graphics card, so this uses the software renderer
+      # of Windows. It is reported but does not fail the check.
+      - name: Desktop application, whole workflow (Windows)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $out = Join-Path (Get-Location) 'walk'
+          New-Item -ItemType Directory $out | Out-Null
+          $p = Start-Process "$env:PN_BIN\PowderNest.exe" -ArgumentList '--walkthrough', "`"$out`"" -Wait -PassThru
+          Get-ChildItem $out -Recurse -File | Select-Object -ExpandProperty Name
+          if ($p.ExitCode -ne 0) { throw "The application ended with $($p.ExitCode)" }
+          & "$env:PN_BIN\pnest.exe" verify (Get-Item "$out\export\*.json").FullName; if ($LASTEXITCODE) { throw 'the exported job did not verify' }
+          '::notice title=Desktop application::the whole workflow ran on this machine'
+
+      - name: Uninstall (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process "$env:PN_BIN\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          Start-Sleep 5
+          if (Test-Path "$env:PN_BIN\PowderNest.exe") { throw 'The application is still there after uninstalling' }
+
+      - name: Upgrade from 1.0.0 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.0.0 --repo $env:GITHUB_REPOSITORY --pattern 'PowderNest-Setup-1.0.0.exe' --dir old
+          foreach ($setup in (Get-Item old\*.exe), (Get-Item zip\PowderNest-Setup-*.exe)) {
+            $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$setup ended with $($p.ExitCode)" }
+            $entries = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -like 'PowderNest*')
+            $entries.DisplayName
+            if ($entries.Count -ne 1) { throw "Expected one installed PowderNest, found $($entries.Count)" }
+          }
+          $want = (Get-Item zip\PowderNest-Setup-*.exe).BaseName -replace '.*-', ''
+          if ($entries[0].DisplayVersion -ne $want) { throw "Installed version is $($entries[0].DisplayVersion), not $want" }

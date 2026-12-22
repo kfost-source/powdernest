@@ -26,9 +26,9 @@ pub(crate) struct CpuSample {
     pub pp0_pwh: Option<u64>,
 }
 
-/// Cumulative CPU energy counter (RAPL through EMI or PDH).
+/// Cumulative CPU energy counter (RAPL through EMI, PDH or powercap).
 pub(crate) trait CpuCounter: Send {
-    /// "emi" or "pdh".
+    /// "emi", "pdh" or "powercap".
     fn method(&self) -> &'static str;
     fn read(&mut self) -> Option<CpuSample>;
 }
@@ -48,7 +48,7 @@ pub(crate) trait GpuCounter: Send + Sync {
 /// when it is queried, one that only moves in coarse steps and one that is
 /// stuck all fail; the meter then integrates sampled power instead, which is
 /// always valid. Blocks (sleeping) for about 0.3 s.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) fn energy_counter_tracks_power(
     power_w: impl Fn() -> Option<f64>,
     energy_mj: impl Fn() -> Option<u64>,

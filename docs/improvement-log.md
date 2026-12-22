@@ -238,6 +238,107 @@ What got worse, plainly: on the two held-out scenarios whose build height is fix
 
 The Stress scenario has no first-version measurement under the same conditions (the first version was never run on it). Its first run in this cycle took 1733 s and 6.28 GB; it now takes 502 s and 1.30 GB (single runs), against targets of 1800 s and 8 GB.
 
+## After the cycle: multi-step exits (`multi_step_removal`, off by default)
+
+Hypothesis: letting parts into pockets they can only leave by several straight moves lowers builds. Tuning jobs only, seed given, 0.1 mm voxels, 3 threads, one run each. Height in mm, CPU time in s. "Multi-step" is the number of parts the packer placed that way with at most 3 moves. "Control" has the switch off and `height_weight` changed from 12 to 12.05, which means nothing in itself and shows how far heights move by chance.
+
+| Job | Off | On | Control | Multi-step |
+|---|---|---|---|---|
+| adversarial, fill 0.04, seed 31 | 23.90 · 55 | 23.90 · 60 | | 0 of 53 |
+| adversarial, fill 0.04, seed 32 | 32.60 · 79 | 32.60 · 92 | | 3 of 70 |
+| adversarial, fill 0.04, seed 33 | 25.80 · 42 | 25.80 · 41 | | 0 of 33 |
+| adversarial, fill 0.04, seed 34 | 21.10 · 94 | 21.10 · 105 | | 4 of 80 |
+| adversarial, fill 0.08, seed 31 | 37.80 · 192 | 37.80 · 207 | | 23 of 124 |
+| adversarial, fill 0.08, seed 32 | 34.30 · 194 | 33.90 · 165 | 34.30 · 178 | 20 of 89 |
+| adversarial, fill 0.08, seed 33 | 25.80 · 54 | 25.80 · 57 | | 0 of 35 |
+| adversarial, fill 0.08, seed 34 | 36.20 · 142 | 35.90 · 127 | 35.20 · 123 | 17 of 97 |
+| mixed, fill 0.15, seed 31 | 33.10 · 171 | 33.10 · 161 | 33.10 · 145 | 17 of 120 |
+| mixed, fill 0.15, seed 32 | 42.70 · 321 | 42.80 · 335 | 42.30 · 366 | 40 of 246 |
+| mixed, fill 0.15, seed 33 | 49.70 · 544 | 49.30 · 590 | 49.20 · 495 | not counted |
+| mixed, fill 0.15, seed 34 | 54.40 · 750 | 53.40 · 727 | 54.40 · 680 | 109 of 418 |
+| tune-mixed | 41.20 · 470 | 40.90 · 354 | | 69 of 220 |
+| tune-large_with_filler | 37.70 · 51 | 37.70 · 49 | | 0 of 150 |
+| tune-many_small | 9.50 · 47 | 9.50 · 54 | | 2 of 300 |
+
+- **Generated jobs: no gain that can be told from chance.** Over the six jobs with a control the heights add up to 250.4 (off), 248.4 (on) and 248.5 (control). In every one of these layouts the verifier found an order with straight exits only, so the multi-step placements were not even needed to take the parts out.
+- **Allowing 5 moves instead of 3** changes little: 248.3 over the same six jobs.
+- **CPU time.** The spread between runs with the same layout is about 20% here, larger than any effect of the switch. Counted directly, the path searches took 0.3 s or less per job, of 47 to 750 s.
+- **A job made to need it.** A closed housing of 50 × 50 × 26 mm with a 20 mm window in its top, and blocks of 9 × 9 × 7 mm, on a 60 × 60 mm plate. Height off → on: 20 blocks 26 → 26, 24 blocks 31 → 26, 28 blocks 31 → 31, 32 blocks 32 → 31, 36 blocks 35 → 31, 40 blocks 35 → 35, 48 blocks 40 → 35. Six blocks go to the cavity's corners and need 2 or 3 moves. The gain comes in steps because it is a layer of blocks saved or not.
+- **Decision.** Kept, off by default.
+
+## After the cycle: four changes scored together (version 1.1.0)
+
+Four of the next steps listed in the final summary were built in parallel, each behind its own switch, and scored one at a time on a quiet machine: the `scenarios`, `presets` and held-out jobs, plus two new held-out jobs with 3,000 and 10,000 small parts. The rule was the one used in the cycle: a change is switched on only if it improves a tracked number by more than the spread between runs without making another meaningfully worse, on the held-out jobs too, with every layout verified.
+
+- **Per-job packing grid (`adaptive_grid`).** No layout can be lower than the tallest part lying flat. If the parts leave enough room, the job is first tried on a coarse grid; if everything fits at that lowest height, no finer grid can help and the search is over.
+- **Direct search (`local_update`).** Positions are tested on bit masks around the parts already placed, instead of with Fourier transforms of the whole volume. The time saved buys a finer grid: 16 times as many cells for jobs of many small parts, 4 times for all others (`local_all_jobs`).
+- **Lateral refinement (`lateral_refine`).** After packing, parts also move sideways, turn, and the highest ones are placed again, so that parts can drop further.
+- **Multi-step removability (`multi_step_removal`).** See the previous section.
+
+Each change on its own, three runs each, median height in mm · time in s · energy in J:
+
+| Job | 1.0.0 search | Per-job grid | Direct, small parts only | Direct, all jobs | Lateral | Multi-step |
+|---|---|---|---|---|---|---|
+| small | 16.50 · 9.8 · 610 | 16.50 · 1.8 · 62 | 16.50 · 9.8 · 588 | 16.50 · 2.3 · 89 | 16.50 · 12.5 · 698 | 16.50 · 9.9 · 610 |
+| reference | 80.15 · 65.7 · 3740 | 80.15 · 65.1 · 3649 | 80.15 · 65.5 · 3717 | 80.15 · 19.9 · 942 | 80.15 · 77.4 · 4337 | 80.15 · 67.4 · 3805 |
+| preset-many_small | 14.90 · 18.2 · 946 | 14.90 · 18.8 · 999 | 13.40 · 2.0 · 77 | 13.40 · 2.0 · 77 | 14.70 · 20.8 · 1083 | 14.90 · 18.6 · 973 |
+| preset-mixed | 46.00 · 25.8 · 1417 | 46.00 · 28.3 · 1529 | 46.00 · 25.7 · 1536 | 44.30 · 9.3 · 497 | 44.90 · 31.2 · 1685 | 46.00 · 25.4 · 1429 |
+| preset-large_with_filler | 61.30 · 6.3 · 356 | 61.30 · 1.3 · 44 | 61.30 · 6.3 · 371 | 61.30 · 3.0 · 135 | 61.30 · 6.6 · 364 | 61.30 · 6.2 · 352 |
+| preset-adversarial | 42.00 · 4.4 · 181 | 42.00 · 2.7 · 91 | 42.00 · 4.4 · 184 | 42.00 · 4.0 · 169 | 42.00 · 5.0 · 248 | 42.00 · 4.3 · 181 |
+| held-many_small | 9.00 · 18.2 · 1007 | 9.00 · 18.3 · 1056 | 8.40 · 0.8 · 25 | 8.40 · 0.8 · 23 | 8.70 · 23.3 · 1281 | 9.00 · 18.3 · 983 |
+| held-mixed | 49.50 · 70.4 · 4084 | 49.50 · 71.1 · 4189 | 49.50 · 69.3 · 3914 | 49.20 · 8.6 · 464 | 48.70 · 81.9 · 4687 | 48.30 · 70.1 · 3925 |
+| held-large_with_filler | 20.60 · 7.0 · 395 | 20.60 · 0.9 · 27 | 20.60 · 7.0 · 388 | 20.60 · 1.2 · 37 | 20.60 · 10.5 · 557 | 20.60 · 7.0 · 377 |
+| held-adversarial | 32.20 · 12.8 · 785 | 32.20 · 2.8 · 115 | 32.20 · 12.5 · 730 | 32.20 · 3.2 · 151 | 32.20 · 13.3 · 752 | 32.20 · 12.9 · 787 |
+| held-thousands | 71.70 · 193.7 · 10241 | – | 67.20 · 19.2 · 899 | – | – | – |
+| held-ten-thousand | 149.80 · 524.6 · 27487 | – | 150.00 · 65.6 · 3672 | – | – | – |
+
+"Direct, all jobs" was scored with 4 times the cells for every job. The two jobs with thousands of parts were only run where the change could apply. Stress was only run with the final combination.
+
+All changes that were switched on, together:
+
+| Job | Parts placed | Build height | Change | Time | Energy | Peak memory |
+|---|---|---|---|---|---|---|
+| small | 30 → 30 of 30 | 16.50 → 16.50 mm | same | 9.8 → 2.1 s | 610 → 77 J | 0.78 → 0.11 GB |
+| reference | 200 → 200 of 200 | 80.15 → 75.35 mm | -6.0% | 65.7 → 39.0 s | 3740 → 1840 J | 0.89 → 0.66 GB |
+| stress | 500 → 500 of 500 | 208.13 → 182.10 mm | -12.5% | 489.8 → 495.8 s | 24644 → 22589 J | 1.31 → 1.23 GB |
+| preset-many_small | 500 → 500 of 500 | 14.90 → 13.20 mm | -11.4% | 18.2 → 10.5 s | 946 → 441 J | 0.56 → 0.25 GB |
+| preset-mixed | 233 → 233 of 233 | 46.00 → 43.10 mm | -6.3% | 25.8 → 14.1 s | 1417 → 696 J | 0.62 → 0.44 GB |
+| preset-large_with_filler | 250 → 250 of 250 | 61.30 → 61.30 mm | same | 6.3 → 1.3 s | 356 → 40 J | 0.70 → 0.10 GB |
+| preset-adversarial | 17 → 17 of 17 | 42.00 → 42.00 mm | same | 4.4 → 3.0 s | 181 → 108 J | 0.63 → 0.14 GB |
+| held-many_small | 300 → 300 of 300 | 9.00 → 8.20 mm | -8.9% | 18.2 → 5.6 s | 1007 → 204 J | 0.73 → 0.10 GB |
+| held-mixed | 382 → 382 of 382 | 49.50 → 48.40 mm | -2.2% | 70.4 → 20.8 s | 4084 → 1040 J | 1.16 → 0.51 GB |
+| held-large_with_filler | 150 → 150 of 150 | 20.60 → 20.60 mm | same | 7.0 → 0.7 s | 395 → 16 J | 0.91 → 0.07 GB |
+| held-adversarial | 32 → 32 of 32 | 32.20 → 32.20 mm | same | 12.8 → 3.1 s | 785 → 138 J | 0.99 → 0.12 GB |
+| held-thousands | 3000 → 3000 of 3000 | 71.70 → 67.00 mm | -6.6% | 193.7 → 33.3 s | 10241 → 1609 J | 1.16 → 1.16 GB |
+| held-ten-thousand | 2419 → 3727 of 10000 | 149.80 → 150.00 mm | +0.1% | 524.6 → 88.4 s | 27487 → 4625 J | 0.84 → 1.20 GB |
+
+Twenty-four fresh jobs (seeds 201 to 206, one run each), the three winners together against the 1.0.0 search. The small-part jobs here still used 4 times the cells:
+
+| Kind | Lower / same / higher | Mean height | Total time | Total energy |
+|---|---|---|---|---|
+| many small parts | 6 / 0 / 0 | −13.0% | 113 → 36 s | 6080 → 1480 J |
+| adversarial | 3 / 3 / 0 | −3.2% | 161 → 96 s | 8705 → 4701 J |
+| mixed | 6 / 0 / 0 | −2.8% | 443 → 117 s | 24475 → 5818 J |
+| reference size | 6 / 0 / 0 | −5.0% | 415 → 246 s | 22447 → 12631 J |
+
+**Decisions**
+
+- **Per-job grid, direct search for all jobs, lateral refinement: on by default.** Lateral refinement costs time on its own (up to half as much again on jobs it cannot lower). It is kept because it lowers builds and the other two save far more than it costs.
+- **Multi-step removability: stays off.** Held-mixed went from 49.50 to 48.30 mm, and on the fresh mixed jobs it lowered 5 of 6 (−1.9% on average, none higher). The other fresh kinds showed nothing: small +0.5%, adversarial 0%, reference −0.5%. The control in the previous section moves heights by a similar amount, so this may be a small real effect on dense mixed jobs or chance; it is not settled. It also cannot be combined with the direct search, which gains more.
+
+**Settings tried and not used**
+
+- 8 or 16 times the cells for general jobs: 0 to 3.4% lower at 2 to 6 times the cost. Kept at 4.
+- 4 times the cells for thousands of small parts: 69.4 mm on held-thousands against 67.2 mm with 16 times. This is why there are two settings.
+- The coarse attempt is skipped when the parts would fill more than 40% of the lowest possible build. This limit was lowered from 50% **after** seeing the scores: no attempt had succeeded above 33%. When an attempt would have failed anyway, skipping it saves time and leaves the layout as it was.
+
+**Checks**
+
+- Every one of the 384 scoring runs passed the verifier with nothing withdrawn, and repeated runs gave identical layouts, except that the 1.0.0 search on the 10,000-part job ran into its time budget and placed 2408 or 2419 parts.
+- The final check takes longer on the tighter layouts: about 155 → 353 s on Stress, 9 → 20 s on Reference. More surfaces lie right at the required gap, where only the exact test decides.
+- With the switches off, the engine gives exactly the layouts of 1.0.0 on the two jobs compared.
+- The known-answer and brute-force tests of the verifier were not edited.
+
 ## What the three tracks covered
 
 - **Capability.** Build height (iterations 7 to 10), parts placed inside the time budget (3 and 10), and failure hunting: the importer is fuzzed in its test suite (300 mutated files per format on every run; a 250,000-file soak found no crash), the pipeline tests sweep 10 µm and 100 µm voxels, tiny and oblong volumes, zero and 60-voxel gaps, all four presets including adversarial, and both rotation sets. Every failure found during the work became a regression test or a logged fix: the overlap on cell-aligned faces, parts left unplaced in removable-only pockets, and construction cut off at half the budget.

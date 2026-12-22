@@ -52,6 +52,11 @@ pub fn scenarios() -> Vec<Scenario> {
         s("held-many_small", &["heldout"], 40.0, 100, "many_small", 300, none, 124, 120.0, None),
         s("held-large_with_filler", &["heldout"], 100.0, 100, "large_with_filler", 150, none, 122, 120.0, None),
         s("held-adversarial", &["heldout"], 100.0, 100, "adversarial", 0, Some(0.04), 123, 120.0, None),
+        // thousands of small parts: one tuning seed, one held-out seed, and a
+        // larger job that is only ever scored, never tuned on
+        s("tune-thousands", &["thousands-tuning"], 100.0, 100, "many_small", 3000, none, 24, 300.0, None),
+        s("held-thousands", &["thousands"], 100.0, 100, "many_small", 3000, none, 125, 300.0, None),
+        s("held-ten-thousand", &["thousands"], 150.0, 100, "many_small", 10000, none, 126, 600.0, None),
     ]
 }
 
@@ -134,7 +139,7 @@ pub fn cmd_bench(args: &mut Args) -> Result<i32, String> {
     let wanted: Vec<&str> = set.split(',').collect();
     let list: Vec<Scenario> = scenarios().into_iter().filter(|s| wanted.contains(&"all") || wanted.contains(&s.name) || s.sets.iter().any(|t| wanted.contains(t))).collect();
     if list.is_empty() {
-        return Err(format!("no scenario matches '{set}'. Sets: small, reference, stress, scenarios, presets, tuning, heldout, all"));
+        return Err(format!("no scenario matches '{set}'. Sets: small, reference, stress, scenarios, presets, tuning, heldout, thousands-tuning, thousands, all"));
     }
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;

@@ -152,19 +152,37 @@ fn dim(text: impl Into<String>) -> RichText {
     RichText::new(text).color(TEXT_DIM).size(12.5)
 }
 
-fn kv_status(ui: &mut egui::Ui, k: &str, ok: bool, good: &str, bad: &str) {
+/// `full` where it fits in what is left of the row, else `short` with `full`
+/// on hover (cut with an ellipsis if even that is too wide).
+fn fitted(ui: &mut egui::Ui, full: String, short: String) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = ui.painter().layout_no_wrap(full.clone(), font, TEXT_DIM).size().x;
+    if width <= ui.available_width() {
+        ui.label(full);
+    } else {
+        ui.add(egui::Label::new(short).truncate().show_tooltip_when_elided(false)).on_hover_text(full);
+    }
+}
+
+fn kv_status(ui: &mut egui::Ui, k: &str, ok: bool, good: [&str; 2], bad: [&str; 2]) {
     ui.label(RichText::new(k).color(TEXT_DIM));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         icon(ui, if ok { Icon::Check } else { Icon::Cross }, if ok { OK } else { BAD });
-        ui.label(if ok { good } else { bad });
+        let [full, short] = if ok { good } else { bad };
+        fitted(ui, full.to_string(), short.to_string());
     });
     ui.end_row();
 }
 
 fn kv(ui: &mut egui::Ui, k: &str, v: impl Into<String>) {
+    let v = v.into();
+    kv_short(ui, k, v.clone(), v);
+}
+
+fn kv_short(ui: &mut egui::Ui, k: &str, full: impl Into<String>, short: impl Into<String>) {
     ui.label(RichText::new(k).color(TEXT_DIM));
-    ui.add(egui::Label::new(v.into()).truncate());
+    fitted(ui, full.into(), short.into());
     ui.end_row();
 }
 
@@ -176,6 +194,8 @@ impl App {
         if let Some(p) = settings.params {
             if p.validate(&profile).is_empty() {
                 params = p;
+                // Not editable here, so always those of this version.
+                params.tuning = Default::default();
             }
         }
         let mut view = Viewport::new(cc);
@@ -680,12 +700,15 @@ impl App {
             // 1: layout
             let ui = &mut cols[0];
             ui.label(RichText::new("Layout").strong());
+            // The longest label would leave too little room for the values.
+            let narrow = ui.available_width() < 230.0;
             egui::Grid::new("r1").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
                 kv(ui, "Parts placed", format!("{} of {}", m.parts_placed, m.parts_requested));
-                kv(ui, "Build height", format!("{:.2} mm ({} voxels)", m.build_height_mm, m.build_height_voxels));
+                kv_short(ui, "Build height", format!("{:.2} mm ({} voxels)", m.build_height_mm, m.build_height_voxels), format!("{:.2} mm", m.build_height_mm));
                 kv(ui, "Packing density", format!("{:.1}%", m.packing_density * 100.0));
-                kv(ui, "Volume utilization", format!("{:.1}%", m.volume_utilization * 100.0));
-                kv(ui, "Packer", if out.packer == PackerKind::TrueShape { "True shape" } else { "Bounding box (baseline)" });
+                kv(ui, if narrow { "Utilization" } else { "Volume utilization" }, format!("{:.1}%", m.volume_utilization * 100.0));
+                let (full, short) = if out.packer == PackerKind::TrueShape { ("True shape", "True shape") } else { ("Bounding box (baseline)", "Baseline") };
+                kv_short(ui, "Packer", full, short);
             });
             if stale {
                 status(ui, Icon::Warn, WARN, RichText::new("Out of date: nest again").color(WARN));
@@ -699,16 +722,22 @@ impl App {
                 icon(ui, if ok { Icon::Check } else { Icon::Cross }, if ok { OK } else { BAD });
                 ui.label(RichText::new(if ok { "PASS" } else { "FAIL" }).color(if ok { OK } else { BAD }).strong());
             });
-            let gap = |v: Option<u32>, req: u32| match v {
-                Some(g) => format!("{} voxels ({:.3} mm); {} requested", g, out.params.gap_mm(g), req),
-                None => format!("over {} voxels; {} requested", req + m.gap_search_extra, req),
+            let gap = |ui: &mut egui::Ui, k: &str, v: Option<u32>, req: u32| match v {
+                Some(g) => {
+                    let mm = out.params.gap_mm(g);
+                    kv_short(ui, k, format!("{g} voxels ({mm:.3} mm); {req} requested"), format!("{mm:.3} mm"));
+                }
+                None => {
+                    let g = req + m.gap_search_extra;
+                    kv_short(ui, k, format!("over {g} voxels; {req} requested"), format!("over {g} vx"));
+                }
             };
             egui::Grid::new("r2").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
-                kv_status(ui, "Containment", out.verify.containment_ok, "inside the volume", "outside the volume");
-                kv_status(ui, "Spacing", out.verify.spacing_ok, "kept at print resolution", "violated");
-                kv_status(ui, "Removability", out.verify.removability_ok, "every part comes out", "not certified");
-                kv(ui, "Linear gap", gap(m.min_gap_linear, m.gap_linear_requested));
-                kv(ui, "Diagonal gap", gap(m.min_gap_diagonal, m.gap_diagonal_requested));
+                kv_status(ui, "Containment", out.verify.containment_ok, ["inside the volume", "inside"], ["outside the volume", "outside"]);
+                kv_status(ui, "Spacing", out.verify.spacing_ok, ["kept at print resolution", "kept"], ["violated", "violated"]);
+                kv_status(ui, "Removability", out.verify.removability_ok, ["every part comes out", "all parts"], ["not certified", "failed"]);
+                gap(ui, "Linear gap", m.min_gap_linear, m.gap_linear_requested);
+                gap(ui, "Diagonal gap", m.min_gap_diagonal, m.gap_diagonal_requested);
             });
             for v in out.verify.violations.iter().take(2) {
                 status(ui, Icon::Cross, BAD, RichText::new(&v.message).color(BAD).size(12.5));
@@ -717,25 +746,29 @@ impl App {
             let ui = &mut cols[2];
             ui.label(RichText::new("Run").strong());
             egui::Grid::new("r3").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
-                kv(ui, "Time", format!("{:.1} s (pack {:.1}, refine {:.1}, verify {:.1})", m.seconds.total, m.seconds.pack, m.seconds.refine, m.seconds.verify));
-                kv(ui, "CPU time", format!("{:.1} s on {} threads", m.cpu_time_s, m.threads));
+                let t = &m.seconds;
+                kv_short(ui, "Time", format!("{:.1} s (pack {:.1}, refine {:.1}, verify {:.1})", t.total, t.pack, t.refine, t.verify), format!("{:.1} s", t.total));
+                kv_short(ui, "CPU time", format!("{:.1} s on {} threads", m.cpu_time_s, m.threads), format!("{:.1} s", m.cpu_time_s));
                 kv(ui, "Peak memory", format!("{:.2} GB", m.peak_memory_bytes as f64 / (1u64 << 30) as f64));
                 let energy = match &m.energy {
                     Some(e) => match e.total_j {
-                        Some(j) => format!("{:.0} J measured", j),
-                        None => "not measurable (CPU time is the proxy)".to_string(),
+                        Some(j) => (format!("{j:.0} J measured"), format!("{j:.0} J")),
+                        None => ("not measurable (CPU time is the proxy)".to_string(), "no sensor".to_string()),
                     },
-                    None => "not measured".to_string(),
+                    None => ("not measured".to_string(), "none".to_string()),
                 };
-                kv(ui, "Energy", energy);
+                kv_short(ui, "Energy", energy.0, energy.1);
                 let why = match out.stop_reason {
                     pn_engine::StopReason::SinglePass => "single pass",
                     pn_engine::StopReason::Converged => "stopped early: converged",
+                    pn_engine::StopReason::HeightFloor => "stopped early: lowest possible height",
                     pn_engine::StopReason::RoundLimit => "round limit reached",
                     pn_engine::StopReason::TimeBudget => "time budget reached",
                     pn_engine::StopReason::Cancelled => "cancelled",
                 };
-                kv(ui, "Search", format!("{} rounds, {}", m.search_rounds, why));
+                let rounds = format!("{} round{}", m.search_rounds, if m.search_rounds == 1 { "" } else { "s" });
+                let cells = m.packing_grid.as_ref().map(|g| format!(", {:.2} mm cells", out.grid.vox_to_mm(g.cell_voxels))).unwrap_or_default();
+                kv_short(ui, "Search", format!("{rounds}, {why}{cells}"), rounds);
             });
             // 4: selection, unplaced parts, parameters
             let ui = &mut cols[3];
@@ -763,9 +796,11 @@ impl App {
                     egui::Grid::new("r4").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
                         kv(ui, "Name", part.name.clone());
                         kv(ui, "Copy", format!("{} of {}", pl.copy + 1, part.quantity));
-                        kv(ui, "Position", format!("{:.2}, {:.2}, {:.2} mm", pl.translation[0] as f64 * v, pl.translation[1] as f64 * v, pl.translation[2] as f64 * v));
-                        kv(ui, "Orientation", format!("#{}: part X,Y,Z from {} {} {}", pl.rotation, axis(0), axis(1), axis(2)));
-                        kv(ui, "Dimensions", format!("{:.2} × {:.2} × {:.2} mm", ext[0] as f64 / 1e6, ext[1] as f64 / 1e6, ext[2] as f64 / 1e6));
+                        let at = pl.translation.map(|t| t as f64 * v);
+                        kv_short(ui, "Position", format!("{:.2}, {:.2}, {:.2} mm", at[0], at[1], at[2]), format!("{:.1}, {:.1}, {:.1}", at[0], at[1], at[2]));
+                        kv_short(ui, "Orientation", format!("#{}: part X,Y,Z from {} {} {}", pl.rotation, axis(0), axis(1), axis(2)), format!("#{}", pl.rotation));
+                        let size = ext.map(|e| e as f64 / 1e6);
+                        kv_short(ui, "Dimensions", format!("{:.2} × {:.2} × {:.2} mm", size[0], size[1], size[2]), format!("{:.1}×{:.1}×{:.1}", size[0], size[1], size[2]));
                     });
                 }
             } else {

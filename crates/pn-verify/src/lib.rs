@@ -8,6 +8,7 @@
 //! `verify` returns `pass == true`.
 
 pub mod bitvol;
+pub mod path;
 pub mod removal;
 pub mod solid;
 pub mod spacing;
@@ -114,7 +115,22 @@ pub struct Violation {
 pub struct RemovalStep {
     pub part: u32,
     pub copy: u32,
+    /// "+Z", "-X" … for a single straight move; "multi-step +Z" when the
+    /// part first has to be moved along `waypoints` and then leaves that way.
     pub direction: String,
+    /// Only for a multi-step removal: the part's translation in print voxels
+    /// where it stands and at each change of direction. The moves between
+    /// them are parallel to an axis; the last one, along `direction`, starts
+    /// at the last point.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waypoints: Vec<[i64; 3]>,
+}
+
+impl RemovalStep {
+    /// Straight moves needed to take the part out.
+    pub fn moves(&self) -> usize {
+        self.waypoints.len().max(1)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -151,7 +167,8 @@ pub struct VerifyReport {
     pub min_gap_diagonal: Option<u32>,
     pub gap_search_extra: u32,
     pub gaps_measured: bool,
-    /// One removal order that was found: each part leaves in a straight line.
+    /// One removal order that was found: each part leaves in a straight line,
+    /// or in several (see `RemovalStep`).
     pub removal_order: Vec<RemovalStep>,
     pub violations: Vec<Violation>,
     /// The (part, copy) instances named in the violations: for a spacing
@@ -398,7 +415,12 @@ pub fn verify(job: &Job, params: &Params, layout: &Layout, opts: &VerifyOptions)
             rep.removability_ok = true;
             rep.removal_order = order
                 .iter()
-                .map(|&(i, d)| RemovalStep { part: insts[i].part, copy: insts[i].copy, direction: removal::dir_name(d).to_string() })
+                .map(|s| RemovalStep {
+                    part: insts[s.inst].part,
+                    copy: insts[s.inst].copy,
+                    direction: format!("{}{}", if s.path.is_some() { "multi-step " } else { "" }, removal::dir_name(s.dir)),
+                    waypoints: s.path.as_ref().map(|p| p.points.clone()).unwrap_or_default(),
+                })
                 .collect();
         } else if !cancelled() {
             for &i in &stuck {
@@ -409,7 +431,7 @@ pub fn verify(job: &Job, params: &Params, layout: &Layout, opts: &VerifyOptions)
                 &mut rep,
                 "removability",
                 format!(
-                    "{} part(s) cannot be taken out in a straight line along any axis once the others are removed, so they may be linked: {}{}",
+                    "{} part(s) cannot be taken out by straight moves along the axes once the others are removed, so they may be linked: {}{}",
                     stuck.len(),
                     names.join(", "),
                     if stuck.len() > names.len() { ", …" } else { "" }

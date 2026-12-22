@@ -228,6 +228,22 @@ fn open_range(lo: i64, hi: i64, s: i64) -> (i64, i64) {
     (first, last)
 }
 
+impl Drop for Level {
+    /// Give this level's share of the cache limits back.
+    #[allow(deprecated)] // `fetch_update` has a new name in the newest Rust only
+    fn drop(&mut self) {
+        let give_back = |count: &AtomicUsize, n: usize| {
+            let _ = count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| Some(c.saturating_sub(n)));
+        };
+        if let Ok(map) = self.bricks.get_mut() {
+            give_back(&CACHED_BRICKS, map.values().filter(|v| matches!(***v, Brick::Bits(_))).count());
+        }
+        if let Ok(map) = self.cols.get_mut() {
+            give_back(&CACHED_COLS, map.len());
+        }
+    }
+}
+
 impl Level {
     pub fn new(solid: &Solid, voxel_nm: i64, m: i64) -> Level {
         let cell = voxel_nm * m;

@@ -1,6 +1,24 @@
 # Final summary
 
-PowderNest 1.0.0, delivered 20 December 2026.
+PowderNest 1.0.0 was delivered on 20 December 2026. Version 1.1.0, described first, was published on 22 December 2026. The rest of this document describes 1.0.0; points that 1.1.0 changes are marked.
+
+## Version 1.1.0 (22 December 2026)
+
+Four next steps from the list at the end of this document were tried, and Linux and macOS support was added.
+
+| Scenario | Build height, 1.0.0 → 1.1.0 | Time | Peak memory |
+|---|---|---|---|
+| Small | 16.50 → 16.50 mm | 9.8 → 2.1 s | 0.78 → 0.11 GB |
+| Reference | 80.15 → 75.35 mm (−6.0%) | 65.7 → 39.0 s | 0.89 → 0.66 GB |
+| Stress | 208.13 → 182.10 mm (−12.5%) | 489.8 → 495.8 s | 1.31 → 1.23 GB |
+| 3,000 small parts | 71.70 → 67.00 mm (−6.6%) | 193.7 → 33.3 s | 1.16 → 1.16 GB |
+
+- **Now on by default:** lateral refinement, the per-job packing grid, and a direct search that replaces Fourier transforms. No benchmark job came out higher than before. On Stress the packing is more than twice as fast, but the final check of the tighter layout takes longer, so the total time is unchanged.
+- **Built but off by default:** the multi-step removability test. Its gain on generated jobs cannot be told from chance; it does help where parts must go into a hollow housing through a narrow window.
+- **Linux and macOS:** the program builds, passes its tests, installs and runs on Ubuntu 22.04 (x86-64) and macOS 15 (Apple Silicon and Intel), tested on GitHub's machines.
+- **Tests:** 201, all passing. Nothing in the verifier's known-answer tests was loosened.
+
+What 1.1.0 has **not** been tested on: Linux with a real graphics card, other Linux distributions or macOS versions, use by hand on Linux or macOS, and benchmarks on either. The Windows installer is installed and used by script on a fresh Windows Server 2025 machine, not on a fresh Windows 11.
 
 ## What works
 
@@ -52,18 +70,18 @@ What this does **not** prove:
 ## What falls short of the brief
 
 1. **Clean-install test.** As above: not run in a clean environment.
-2. **Removability is conservative by design, and narrower than the design note proposed.** Only straight-line removal along an axis is certified. Arrangements that need a multi-step path or a rotation are never produced. The flood-fill fallback in the design note was not built.
-3. **Refinement tightens gaps along Z only.** Lateral gaps keep the width the packing grid left. The *smallest* gap equals the request, but the typical lateral gap is wider than requested by up to about two packing cells.
+2. **Removability is conservative by design, and narrower than the design note proposed.** Only straight-line removal along an axis is certified. Arrangements that need a multi-step path or a rotation are never produced. The flood-fill fallback in the design note was not built. *1.1.0: the verifier certifies multi-step exits; the packer uses them only when asked.*
+3. **Refinement tightens gaps along Z only.** Lateral gaps keep the width the packing grid left. The *smallest* gap equals the request, but the typical lateral gap is wider than requested by up to about two packing cells. *1.1.0: refinement also closes sideways gaps.*
 4. **Orientation sets.** "None", 24 axis-aligned orientations and a 45° set are implemented. The 45° set is covered by tests but was not benchmarked.
 5. **The search is short.** The brief asked for a real search over order, orientation and position. Orientation and position are searched exhaustively for every part; part order is explored by a lift-and-reinsert search that now stops after two stalled rounds, because measurement showed the longer search cost 2–3× the energy for at most 1% of height. A restart search was tried and rejected.
-6. **True-shape nesting does not always beat the baseline.** On the Small scenario both give the same build height, and the true-shape packer takes 10 s to the baseline's 0.7 s.
-7. **Two held-out scenarios use more energy than the first version for no gain** (those whose height is set by one tall part): the engine cannot tell in advance that resolution will not help.
-8. **Jobs with many thousands of parts** are placed at roughly 0.1–0.6 s per evaluation. The work plan coarsens the grid to fit the time budget, but very large jobs will lose quality or leave parts unattempted when the budget ends.
+6. **True-shape nesting does not always beat the baseline.** On the Small scenario both give the same build height, and the true-shape packer takes 10 s to the baseline's 0.7 s. *1.1.0: 2.1 s.*
+7. **Two held-out scenarios use more energy than the first version for no gain** (those whose height is set by one tall part): the engine cannot tell in advance that resolution will not help. *1.1.0: solved by the per-job grid.*
+8. **Jobs with many thousands of parts** are placed at roughly 0.1–0.6 s per evaluation. The work plan coarsens the grid to fit the time budget, but very large jobs will lose quality or leave parts unattempted when the budget ends. *1.1.0: 3,000 parts take 33 s instead of 194 s; of 10,000 parts in a volume too small for them, 3,727 fit instead of 2,419, in 88 s instead of 525 s.*
 9. **Memory estimate.** The pre-run estimate is now an upper bound on what was measured (about 2.4 GB estimated against 0.9–1.3 GB used), but it is a formula, not a guarantee, and it was wrong by 2.6× before the verifier's caches were bounded.
 10. **GPU compute.** Not used. The CPU path meets every target.
 11. **The interface was reviewed from scripted screenshots at 1920 × 1080.** Nobody has used it by hand, and it was not viewed at 2560 × 1440 or at a display scaling other than 100%. While nesting, the 3D view shows the empty volume, not the layout so far.
 12. **Energy** covers the CPU package and the GPU only.
-13. **Linux** was not built or tested.
+13. **Linux** was not built or tested. *1.1.0: Linux and macOS are supported.*
 14. **Code signing** is out of scope; Windows shows an unknown-publisher warning.
 
 ## Raised during the work
@@ -75,10 +93,8 @@ What this does **not** prove:
 
 ## What I would do next
 
-1. Run the installer on a clean Windows 11 machine, and on one without a discrete GPU.
-2. Lateral refinement, or a second placement pass at print resolution for the top layer: the remaining slack is sideways.
-3. Decide per job whether a finer grid can pay, so sparse jobs stop spending energy on resolution they do not need.
-4. A multi-step (flood-fill) removability test, to allow nesting in pockets that are reachable but not along one straight line.
-5. Show the layout so far in the 3D view while nesting.
-6. A faster path for jobs with thousands of small parts (a local search window instead of a whole-grid FFT per evaluation).
-7. Use the process data, when it exists, to replace the placeholder gaps and refine the spacing rule; that is a change to one component (`rule.rs`) and the verifier's statement of the rule.
+1. Run the installer on a clean Windows 11 machine, and on one without a discrete GPU; try the Linux package on a desktop with a real graphics card.
+2. Speed up the verifier at 10 µm: on the tighter layouts of 1.1.0 it takes 353 of the 496 seconds of the Stress scenario, up from about 155.
+3. Show the layout so far in the 3D view while nesting.
+4. Settle whether multi-step exits help dense mixed jobs, with more seeds, and teach the direct search to use them if they do.
+5. Use the process data, when it exists, to replace the placeholder gaps and refine the spacing rule; that is a change to one component (`rule.rs`) and the verifier's statement of the rule.

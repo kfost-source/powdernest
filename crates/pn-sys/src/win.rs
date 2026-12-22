@@ -51,7 +51,7 @@ impl OwnedHandle {
     /// Takes ownership of `h`; None for a null or invalid handle.
     pub(crate) fn new(h: HANDLE) -> Option<OwnedHandle> {
         let v = h as isize;
-        (v != 0 && v != -1).then_some(OwnedHandle(v))
+        (v != 0 && v != -1).then(|| OwnedHandle(v))
     }
     pub(crate) fn raw(&self) -> HANDLE {
         self.0 as HANDLE
@@ -74,7 +74,9 @@ impl Library {
         let w = wide(name);
         // SAFETY: `w` is a NUL-terminated UTF-16 string that outlives the call.
         let h = unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-        (!h.is_null()).then_some(Library(h as isize))
+        // `then`, not `then_some`: a `Library` holding a null handle must never
+        // exist, because dropping it would close that handle.
+        (!h.is_null()).then(|| Library(h as isize))
     }
 
     /// Load a DLL from an absolute path.
@@ -85,7 +87,7 @@ impl Library {
         let w = wide(&path.to_string_lossy());
         // SAFETY: as above; flags 0 with an absolute path loads exactly that file.
         let h = unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), 0) };
-        (!h.is_null()).then_some(Library(h as isize))
+        (!h.is_null()).then(|| Library(h as isize))
     }
 
     fn raw(&self) -> HMODULE {

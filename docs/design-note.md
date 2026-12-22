@@ -156,13 +156,13 @@ The note above is the design as approved. These are the places where the deliver
 
 | Design note said | Delivered | Why |
 |---|---|---|
-| §4: straight-line removability with a flood-fill fallback and flood-fill reinsertion | Straight-line test only. The packer only places a part where it has a straight exit past everything already placed, so the reverse placement order is always a valid disassembly order | The fallback was never needed to obtain certified layouts; the brief accepts a conservative straight-line test (decision 16) |
-| §3: refinement slides parts "toward the floor and its neighbours" | Refinement slides along −Z only. Lateral gaps keep the width the packing grid left | Z slides serve the objective and provably keep the removability certificate (decision 18) |
+| §4: straight-line removability with a flood-fill fallback and flood-fill reinsertion | Straight-line test only. The packer only places a part where it has a straight exit past everything already placed, so the reverse placement order is always a valid disassembly order | The fallback was never needed to obtain certified layouts; the brief accepts a conservative straight-line test (decision 16). Added later: the fallback in the verifier, and multi-step exits in the packer behind a switch that is off by default (decision 28) |
+| §3: refinement slides parts "toward the floor and its neighbours" | In 1.0.0 refinement slides along −Z only. From 1.1.0 it also moves and turns parts sideways, as the note proposed | First left out because Z slides alone keep the removability certificate (decision 18); added once measured to lower builds (decision 29) |
 | §1: packing grid of 3–4 million cells | 8 million cells by default, with a cell size the gap divides evenly, reduced automatically when the job would not fit the time budget | Measured in the improvement cycle: resolution is what lowers build height (iterations 8 to 10) |
 | §3: search puts "most of the budget into reinsertion at the top of the build" | The search still lifts and re-inserts the top of the build, but stops after two stalled rounds | Measured: the long search cost 2–3× the energy for at most 1% of height (iteration 6) |
 | §3: every part evaluated on its own | Copies of small parts are placed several at a time from one evaluation | Measured: halves time on jobs with many parts (iteration 7) |
 | §6: installer "roughly 15–30 MB" | 7.6 MB | |
 | §8: GPU energy from the driver | GPU power sampled once a second and integrated; the driver's cumulative energy counter over-counts on this card | Decision 24 |
 | §9 risk 1: print-resolution time at 10 µm, "minutes, not hours" | 8.4 minutes for the Stress scenario after two fixes found by profiling it | Improvement log, iterations 11 and 12 |
-| §9 risk 2: GPU FFT as the next step if the search is too shallow | Not built. The CPU path meets every target | |
+| §9 risk 2: GPU FFT as the next step if the search is too shallow | Not built. The CPU path meets every target. From 1.1.0 the search no longer uses Fourier transforms by default: it tests positions directly on bit masks | Faster and lower builds (improvement log, version 1.1.0) |
 | §10.5: clean-install test | Run in the owner's current account | Decision 27 |
