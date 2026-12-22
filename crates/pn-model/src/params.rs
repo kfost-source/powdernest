@@ -102,6 +102,34 @@ pub struct SearchTuning {
     pub adaptive_grid: bool,
     /// Target number of packing cells for that first, coarse grid.
     pub probe_cells_target: u64,
+    /// Jobs made of many small parts only: search the packing grid with
+    /// direct bit tests around the parts instead of transforms of the whole
+    /// build, one evaluation per copy. Other jobs are not affected.
+    #[serde(default)]
+    pub local_update: bool,
+    /// `local_update` applies when no part is larger than this fraction of
+    /// the smallest build extent.
+    #[serde(default = "default_local_max_size")]
+    pub local_max_size: f32,
+    /// `local_update` applies from this many part instances on.
+    #[serde(default = "default_local_min_parts")]
+    pub local_min_parts: u32,
+    /// With `local_update`, use up to this many times
+    /// `packing_cells_target` cells.
+    #[serde(default = "default_local_cells")]
+    pub local_cells: f32,
+}
+
+fn default_local_min_parts() -> u32 {
+    200
+}
+
+fn default_local_cells() -> f32 {
+    16.0
+}
+
+fn default_local_max_size() -> f32 {
+    0.1
 }
 
 impl Default for SearchTuning {
@@ -131,6 +159,10 @@ impl Default for SearchTuning {
             refine_min_gain: 0.002,
             adaptive_grid: false,
             probe_cells_target: 1_000_000,
+            local_update: false,
+            local_max_size: default_local_max_size(),
+            local_min_parts: default_local_min_parts(),
+            local_cells: default_local_cells(),
         }
     }
 }
@@ -165,6 +197,10 @@ impl SearchTuning {
             "refine_min_gain" => self.refine_min_gain = p(name, value)?,
             "adaptive_grid" => self.adaptive_grid = p(name, value)?,
             "probe_cells_target" => self.probe_cells_target = p(name, value)?,
+            "local_update" => self.local_update = p(name, value)?,
+            "local_min_parts" => self.local_min_parts = p(name, value)?,
+            "local_cells" => self.local_cells = p(name, value)?,
+            "local_max_size" => self.local_max_size = p(name, value)?,
             _ => return Err(format!("--tune: unknown name '{name}'")),
         }
         Ok(())

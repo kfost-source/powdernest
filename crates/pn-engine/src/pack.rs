@@ -21,15 +21,21 @@
 use crate::bits::Bits3;
 use crate::fft::{good_size, Fft3};
 use crate::grid_choice::FloorGoal;
+use crate::local::{Fields, Scan, Score, Shape};
 use crate::pipeline::{Control, PackResult, Stage, StopReason};
 use crate::prep::Prepared;
 use crate::rule::{CoarseElement, LinearDiagonalRule, SpacingRule};
-use pn_model::{Layout, Params, Placement, UnplacedPart, UnplacedReason};
+use crate::shapes::{rotated_extent, voxel_dims};
+use pn_model::{Job, Layout, Params, Placement, UnplacedPart, UnplacedReason};
 use rayon::prelude::*;
 use rustfft::num_complex::Complex32;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+#[cfg(test)]
+mod direct_tests;
 
 /// The packing grid: cell `c` covers print voxels
 /// `origin + c·k .. origin + (c+1)·k` along each axis.
@@ -76,7 +82,12 @@ pub fn choose_geometry(params: &Params) -> Geometry {
 }
 
 /// Memory the packing grids and FFT buffers need, in bytes.
-pub fn estimate_grid_bytes(params: &Params) -> u64 {
+pub fn estimate_grid_bytes(job: &Job, params: &Params) -> u64 {
+    if use_direct(job, params) {
+        let g = choose_geometry(&plan_direct(job, params)).g;
+        // state (keep-out u16, occupancy) and search fields
+        return ((g[0] * g[1] * g[2]) as f64 * (3.0 + Fields::BYTES_PER_CELL)) as u64;
+    }
     let geo = choose_geometry(params);
     let n = (good_size(geo.g[0]) * good_size(geo.g[1]) * good_size(geo.g[2])) as u64;
     let threads = params.threads.unwrap_or(8) as u64;
@@ -101,6 +112,8 @@ pub struct CPart {
     /// highest cell). Perpendicular coordinates are (y,z), (x,z), (x,y).
     pub lines: [Vec<[u16; 4]>; 3],
     pub digest: u64,
+    /// Prepared for the direct search, when the job uses it.
+    pub shape: Option<crate::local::Shape>,
 }
 
 fn dilate(mask: &Bits3, elem: &CoarseElement) -> (Bits3, usize) {
@@ -170,7 +183,7 @@ impl CPart {
                 }
             }
         }
-        CPart { rot, dims, ncells: mask.count() as u32, digest: mask.digest(), mask, dil, r, lines }
+        CPart { rot, dims, ncells: mask.count() as u32, digest: mask.digest(), mask, dil, r, lines, shape: None }
     }
 }
 
@@ -194,6 +207,8 @@ struct State {
     lmax: [Vec<i16>; 3],
     lmin: [Vec<i16>; 3],
     placed: Vec<Placed>,
+    /// Fields of the direct search, built when first needed.
+    fields: Option<Box<crate::local::Fields>>,
 }
 
 impl State {
@@ -207,7 +222,18 @@ impl State {
             lmax: [vec![-1; ln[0]], vec![-1; ln[1]], vec![-1; ln[2]]],
             lmin: [vec![i16::MAX; ln[0]], vec![i16::MAX; ln[1]], vec![i16::MAX; ln[2]]],
             placed: Vec::new(),
+            fields: None,
         }
+    }
+
+    /// Back to an empty grid, keeping the memory.
+    fn clear(&mut self) {
+        self.keep.fill(0);
+        self.occ.fill(0);
+        self.lmax.iter_mut().for_each(|l| l.fill(-1));
+        self.lmin.iter_mut().for_each(|l| l.fill(i16::MAX));
+        self.placed.clear();
+        self.fields = None;
     }
 
     #[inline]
@@ -267,11 +293,15 @@ impl State {
                 self.lmin[axis][li] = self.lmin[axis][li].min((q[axis] + l[2]) as i16);
             }
         }
+        if let Some(f) = &mut self.fields {
+            f.add(&cp.mask, &cp.dil, cp.r, q);
+        }
         self.placed.push(Placed { inst, cp: cp.clone(), q, esc });
     }
 
     /// Remove the placed part at position `pi` in the placement list.
     fn remove(&mut self, pi: usize) -> Placed {
+        self.fields = None;
         let p = self.placed.remove(pi);
         self.keep_update(&p.cp, p.q, false);
         let g = self.g;
@@ -360,6 +390,39 @@ impl State {
     }
 }
 
+/// A packing state to come back to.
+enum Snapshot {
+    Copy(State),
+    /// The placement list alone; the grids are rebuilt from it. For the
+    /// direct search, whose parts are small and whose grid may be large.
+    List(Vec<Placed>),
+}
+
+impl Snapshot {
+    fn take(st: &mut State, direct: bool) -> Snapshot {
+        // The search fields are of no use afterwards: lifting parts discards
+        // them.
+        st.fields = None;
+        if direct {
+            Snapshot::List(st.placed.clone())
+        } else {
+            Snapshot::Copy(st.clone())
+        }
+    }
+
+    fn restore(self, st: &mut State) {
+        match self {
+            Snapshot::Copy(s) => *st = s,
+            Snapshot::List(list) => {
+                st.clear();
+                for p in list {
+                    st.place(p.inst, &p.cp, p.q, p.esc);
+                }
+            }
+        }
+    }
+}
+
 struct Bufs {
     a: Vec<f32>,
     b: Vec<f32>,
@@ -385,9 +448,18 @@ struct Ctx {
     /// 0 = proximity for every orientation.
     proximity_orientations: usize,
     spectrum_cache_bytes: usize,
+    /// Set when the job uses the direct search: the longest X extent of any
+    /// mask.
+    direct: Option<usize>,
 }
 
 impl Ctx {
+    /// Height term of the score for a part whose top is at layer `top`.
+    fn zterm(&self, gz: usize, htop: usize, top: usize) -> f32 {
+        let hf = top as f32 / gz as f32;
+        self.p_height * hf * hf * hf + self.w_growth * (top as f32 - htop as f32).max(0.0)
+    }
+
     fn plan(&self, n: [usize; 3]) -> Arc<Fft3> {
         let mut m = self.plans.lock().unwrap();
         if m.len() > 12 {
@@ -549,9 +621,25 @@ fn find_place(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
 fn place_batch(st: &mut State, insts: &[u32], cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>, max_batch: usize, reasons: &mut HashMap<u32, UnplacedReason>, stop: &dyn Fn() -> bool) -> usize {
     let g = st.g;
     let mut next = 0usize;
+    let mut scans: Vec<Scan> = Vec::new();
     while next < insts.len() {
         if stop() {
             break;
+        }
+        if let Some(max_dim) = ctx.direct {
+            match find_direct(st, cands, ctx, noise, max_dim, &mut scans) {
+                Found::At(ci, q, esc) => st.place(insts[next], &cands[ci], q, esc),
+                found => {
+                    // no copy of this part can be placed any more
+                    let reason = if matches!(found, Found::NotRemovable) { UnplacedReason::NotRemovable } else { UnplacedReason::NoSpace };
+                    for &i in &insts[next..] {
+                        reasons.insert(i, reason);
+                    }
+                    return insts.len();
+                }
+            }
+            next += 1;
+            continue;
         }
         let m = (insts.len() - next).min(max_batch.max(1));
         if m == 1 {
@@ -610,6 +698,46 @@ fn place_batch(st: &mut State, insts: &[u32], cands: &[Arc<CPart>], ctx: &Ctx, n
     next
 }
 
+/// Cells within this L1 distance of a part are certain to be keep-out.
+fn clear_radius(elem: &CoarseElement) -> usize {
+    match elem {
+        CoarseElement::CubeCross { cube, .. } => *cube as usize,
+        CoarseElement::Offsets(_) => 0,
+    }
+}
+
+/// `find_place` by direct search (see `local.rs`): the best position and
+/// orientation over the whole grid. `scans` starts empty and is handed on
+/// from copy to copy while nothing but copies is placed.
+fn find_direct(st: &mut State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>, max_dim: usize, scans: &mut Vec<Scan>) -> Found {
+    if st.fields.is_none() {
+        st.fields = Some(Box::new(Fields::build(st.g, &st.keep, &st.occ, ctx.dmax, max_dim)));
+    }
+    let (st, g, htop) = (&*st, st.g, st.height());
+    let fields = st.fields.as_ref().unwrap();
+    let zterm = |top: usize| ctx.zterm(g[2], htop, top);
+    let shared = AtomicU32::new(f32::INFINITY.to_bits());
+    scans.resize_with(cands.len(), Scan::default);
+    let per: Vec<Option<(f32, usize, u8)>> = cands
+        .par_iter()
+        .zip(scans.par_iter_mut())
+        .enumerate()
+        .with_max_len(1)
+        .map(|(ci, (cp, scan))| {
+            let sh = cp.shape.as_ref()?;
+            let extra = |gi: usize| noise.map_or(0.0, |(seed, amp)| amp * hash01(seed ^ ((ci as u64) << 40) ^ gi as u64));
+            let score = Score { zterm: &zterm, noise: if noise.is_some() { Some(&extra) } else { None }, top: ctx.zcap };
+            fields.best(sh, &score, &shared, scan, &|q| if st.free_exact(cp, q) { st.escape(cp, q) } else { None })
+        })
+        .collect();
+    let best = per.iter().enumerate().filter_map(|(ci, p)| p.map(|(s, gi, esc)| (s, ci, gi, esc))).min_by(|l, r| l.0.total_cmp(&r.0).then(l.1.cmp(&r.1)));
+    match best {
+        Some((_, ci, gi, esc)) => Found::At(ci, [(gi % g[0]) as u16, ((gi / g[0]) % g[1]) as u16, (gi / (g[0] * g[1])) as u16], esc),
+        None if scans.iter().any(|s| s.trapped) => Found::NotRemovable,
+        None => Found::NoSpace,
+    }
+}
+
 fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f32)>, keep_n: usize, check_escape: bool) -> Candidates {
     let g = st.g;
     let htop = st.height();
@@ -644,8 +772,7 @@ fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
     drop(phi);
 
     let zterm = |top: usize| -> f32 {
-        let hf = top as f32 / g[2] as f32;
-        ctx.p_height * hf * hf * hf + ctx.w_growth * (top as f32 - htop as f32).max(0.0)
+        ctx.zterm(g[2], htop, top)
     };
     // Pass 1: the collision map of one orientation, as a bitmap of free
     // positions and the best height term any of them reaches.
@@ -897,8 +1024,74 @@ fn plan_work(prep: &Prepared) -> Params {
     p
 }
 
+/// Is this a job of many small parts, for which the direct search is used?
+fn use_direct(job: &Job, params: &Params) -> bool {
+    if !params.tuning.local_update || job.instance_count() < params.tuning.local_min_parts as usize {
+        return false;
+    }
+    let grid = params.grid();
+    let limit = params.tuning.local_max_size as f64 * *grid.dims.iter().min().unwrap() as f64;
+    job.parts.iter().all(|p| {
+        let d = voxel_dims(rotated_extent(&p.mesh, 0), grid.voxel_nm);
+        *d.iter().max().unwrap() as f64 <= limit
+    })
+}
+
+/// Nominal cost of the direct search in seconds, like
+/// `NOMINAL_SECONDS_PER_CELL` a constant so that the plan is deterministic:
+/// scanning the grid once per part and orientation, per cell, and placing
+/// one copy, per cell of the space around it.
+const DIRECT_SECONDS_PER_SCANNED_CELL: f64 = 1.3e-11;
+const DIRECT_SECONDS_PER_LOCAL_CELL: f64 = 5.0e-9;
+/// Largest packing grid of the direct search, in cells (about 1 GB).
+const DIRECT_MAX_CELLS: f64 = 1.28e8;
+/// Cells smaller than the gap divided by this bring no lower builds: a cell
+/// is then a few percent of the pitch of the smallest parts.
+const DIRECT_CELLS_PER_GAP: i64 = 10;
+
+/// The work plan for the direct search: a finer packing grid, as far as the
+/// time budget allows. The distance field keeps its reach in millimetres.
+fn plan_direct(job: &Job, params: &Params) -> Params {
+    let mut p = params.clone();
+    let plain = params.tuning.packing_cells_target;
+    let k_plain = choose_geometry(params).k;
+    let set = |p: &mut Params, target: u64| {
+        p.tuning.packing_cells_target = target;
+        let k = choose_geometry(p).k;
+        p.tuning.distance_cap = ((params.tuning.distance_cap as i64 * k_plain + k / 2) / k).clamp(1, 255) as u8;
+        k
+    };
+    let gap = params.gap_linear_voxels.max(params.gap_diagonal_voxels) as i64;
+    let k_min = ((gap + DIRECT_CELLS_PER_GAP - 1) / DIRECT_CELLS_PER_GAP).max(1);
+    let usable: f64 = params.grid().dims.iter().map(|d| (*d as i64 - 2 * params.wall_margin_voxels as i64) as f64 / k_min as f64).product();
+    let mut target = ((plain as f64 * params.tuning.local_cells as f64).min(DIRECT_MAX_CELLS).min(usable) as u64).max(plain);
+    let mut k = set(&mut p, target);
+    if !params.tuning.fit_work_to_budget {
+        return p;
+    }
+    let voxel_nm = params.grid().voxel_nm;
+    let sizes: Vec<([i32; 3], u32)> = job.parts.iter().map(|q| (voxel_dims(rotated_extent(&q.mesh, 0), voxel_nm), q.quantity)).collect();
+    let cost = |p: &Params, k: i64| -> f64 {
+        let g = choose_geometry(p).g;
+        let cells = (g[0] * g[1] * g[2]) as f64;
+        let around = 2.0 * p.tuning.distance_cap as f64;
+        sizes
+            .iter()
+            .map(|(d, n)| {
+                let local: f64 = d.iter().map(|e| *e as f64 / k as f64 + around).product();
+                24.0 * cells * DIRECT_SECONDS_PER_SCANNED_CELL + *n as f64 * local * DIRECT_SECONDS_PER_LOCAL_CELL
+            })
+            .sum()
+    };
+    while cost(&p, k) > params.time_budget_s * 0.6 && target > 250_000 {
+        target /= 2;
+        k = set(&mut p, target);
+    }
+    p
+}
+
 pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
-    let planned = plan_work(prep);
+    let planned = if use_direct(prep.job, &prep.params) { plan_direct(prep.job, &prep.params) } else { plan_work(prep) };
     if planned.tuning.adaptive_grid {
         return crate::grid_choice::run(prep, ctl, &planned);
     }
@@ -910,6 +1103,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
 /// packing cell above it is used.
 pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option<FloorGoal>) -> PackResult {
     let t_pack = Instant::now();
+    let direct = use_direct(prep.job, params);
     let geo = choose_geometry(params);
     let rule = LinearDiagonalRule { gap_linear: params.gap_linear_voxels as i64, gap_diagonal: params.gap_diagonal_voxels as i64 };
     let elem = rule.coarse_element(geo.k);
@@ -937,7 +1131,11 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
                 if out.iter().any(|c| c.digest == digest) {
                     continue;
                 }
-                out.push(Arc::new(CPart::new(rot, mask, &elem)));
+                let mut cp = CPart::new(rot, mask, &elem);
+                if direct {
+                    cp.shape = Some(Shape::new(&cp.mask, clear_radius(&elem), params.tuning.distance_cap.max(1)));
+                }
+                out.push(Arc::new(cp));
             }
             out
         })
@@ -955,6 +1153,7 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
         keep_per_orientation: params.tuning.candidates.max(1) as usize,
         proximity_orientations: params.tuning.proximity_orientations as usize,
         spectrum_cache_bytes: (params.tuning.spectrum_cache_mb as usize) << 20,
+        direct: direct.then(|| cands.iter().flatten().map(|c| c.dims[0]).max().unwrap_or(0)),
     };
 
     // Largest first, within priority.
@@ -981,14 +1180,14 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
     let construct_deadline = params.time_budget_s * 0.85;
     let mut stop = StopReason::SinglePass;
     let mut rounds = 0u32;
-    let max_batch = params.tuning.batch_copies.max(1) as usize;
+    let max_batch = if direct { usize::MAX } else { params.tuning.batch_copies.max(1) as usize };
     let part_of = |i: u32| prep.instances[i as usize].0 as usize;
     // Large parts decide the shape of the build, so each copy gets its own
     // evaluation; small parts are placed several copies at a time.
     let min_extent = *prep.grid.dims.iter().min().unwrap() as f32;
     let batch_for: Vec<usize> = (0..prep.job.parts.len())
         .map(|p| match prep.fits[p].first() {
-            Some(f) if (*f.1.iter().max().unwrap() as f32) <= params.tuning.batch_max_size * min_extent => max_batch,
+            Some(f) if (*f.1.iter().max().unwrap() as f32) <= params.tuning.batch_max_size * min_extent || direct => max_batch,
             _ => 1,
         })
         .collect();
@@ -1136,7 +1335,7 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
             }
             round += 1;
             let mut rng = Rng(params.seed ^ (round as u64).wrapping_mul(0xa076_1d64_78bd_642f));
-            let snapshot = st.clone();
+            let snapshot = Snapshot::take(&mut st, direct);
             let snapshot_reasons = reasons.clone();
             let h = st.height();
             let (b0, b1) = (params.tuning.lift_band_min as f64, params.tuning.lift_band_max.max(params.tuning.lift_band_min) as f64);
@@ -1172,12 +1371,21 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
             let mut aborted = false;
             let list: Vec<u32> = keyed.iter().map(|k| k.2).collect();
             let mut i = 0usize;
+            // Parts the direct search found no place for in this round. It
+            // looks at every position, and re-insertion only fills the grid,
+            // so their other copies need not be tried again.
+            let mut hopeless: HashMap<usize, UnplacedReason> = HashMap::new();
             while i < list.len() {
                 if ctl.cancelled() || ctl.elapsed() > search_deadline {
                     aborted = true;
                     break;
                 }
                 let part = part_of(list[i]);
+                if let Some(reason) = hopeless.get(&part) {
+                    reasons.insert(list[i], *reason);
+                    i += 1;
+                    continue;
+                }
                 let mut end = i + 1;
                 while end < list.len() && end - i < batch_for[part] && part_of(list[end]) == part {
                     end += 1;
@@ -1188,10 +1396,15 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
                     aborted = true;
                     break;
                 }
+                if direct {
+                    if let Some(reason) = reasons.get(&list[end - 1]) {
+                        hopeless.insert(part, *reason);
+                    }
+                }
                 i = end;
             }
             if aborted {
-                st = snapshot;
+                snapshot.restore(&mut st);
                 reasons = snapshot_reasons;
                 continue; // the loop head records why we stop
             }
@@ -1201,7 +1414,7 @@ pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option
                 best = obj;
                 stall = 0;
             } else {
-                st = snapshot;
+                snapshot.restore(&mut st);
                 reasons = snapshot_reasons;
                 stall += 1;
             }

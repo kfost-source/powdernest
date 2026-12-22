@@ -81,6 +81,9 @@ pub fn run(prep: &Prepared, ctl: &Control, planned: &Params) -> PackResult {
     let fine = choose_geometry(planned);
     let mut params = planned.clone();
     params.tuning.packing_cells_target = params.tuning.probe_cells_target.min(cells(&fine) / LEAST_SAVING).max(1000);
+    // The planned grid may have scaled the reach of the distance score to its
+    // own cells; the coarse grid is close to the one that setting is made for.
+    params.tuning.distance_cap = prep.params.tuning.distance_cap;
     let coarse = choose_geometry(&params);
     let fill = fill_below_floor(prep, floor);
     let skip = if cells(&coarse) > cells(&fine) / LEAST_SAVING {

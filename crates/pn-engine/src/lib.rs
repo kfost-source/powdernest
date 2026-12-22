@@ -10,6 +10,7 @@ pub mod export;
 pub mod fft;
 pub mod gen;
 pub mod grid_choice;
+pub mod local;
 pub mod metrics;
 pub mod pack;
 pub mod pipeline;
