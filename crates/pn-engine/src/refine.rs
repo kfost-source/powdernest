@@ -17,6 +17,10 @@
 //! so "no earlier part above me in any shared column" stays true for every
 //! pair; parts that escape sideways are left alone and nothing may slide
 //! into their escape path.
+//!
+//! With `lateral_refine` on, `lateral.rs` also moves parts in any direction,
+//! once, on a coarse level. That can change a part's place in the placement
+//! order; "earlier" above then means that order (`rank`), not the index.
 
 use crate::bits::Bits3;
 use crate::pack::Geometry;
@@ -24,9 +28,9 @@ use crate::pipeline::{Control, Stage};
 use crate::prep::Prepared;
 use crate::rule::{CoarseElement, LinearDiagonalRule, SpacingRule};
 use crate::vox::{Solid, Surface};
-use pn_model::Placement;
+use pn_model::{Layout, Placement};
 use rayon::prelude::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -209,7 +213,7 @@ fn skin_tiles(it: &It, hull: bool, cell_nm: i64, base: &mut Option<(i64, Bits3)>
     Tiles::Lazy { coords: tiles.into_iter().collect(), dm }
 }
 
-fn dilate_elem(b: &Bits3, elem: &CoarseElement) -> Bits3 {
+pub(crate) fn dilate_elem(b: &Bits3, elem: &CoarseElement) -> Bits3 {
     match elem {
         CoarseElement::CubeCross { cube, cross } => b.dilate_cube_cross(*cube as usize, *cross as usize),
         CoarseElement::Offsets(list) => {
@@ -223,6 +227,27 @@ fn dilate_elem(b: &Bits3, elem: &CoarseElement) -> Bits3 {
 }
 
 pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, deadline_s: f64) -> (Vec<Placement>, RefineStats) {
+    let plain = refine(prep, geo, &items, ctl, deadline_s, false);
+    if !prep.params.tuning.lateral_refine || ctl.cancelled() || ctl.elapsed() > deadline_s {
+        return plain;
+    }
+    // Sideways moves lower the layout on their own level, but may fill the
+    // room a high part would have dropped into on a finer one. So the plain
+    // result is kept unless the other is better in the end.
+    let other = refine(prep, geo, &items, ctl, deadline_s, true);
+    let score = |placements: &Vec<Placement>| {
+        let m = crate::metrics::layout_metrics(prep, &Layout { placements: placements.clone(), unplaced: Vec::new() });
+        (m.build_height_voxels, m.mean_part_height_mm)
+    };
+    let (a, b) = (score(&plain.0), score(&other.0));
+    if b.0 < a.0 || (b.0 == a.0 && b.1 < a.1) {
+        other
+    } else {
+        plain
+    }
+}
+
+fn refine(prep: &Prepared, geo: &Geometry, items: &[RItem], ctl: &Control, deadline_s: f64, lateral: bool) -> (Vec<Placement>, RefineStats) {
     let params = &prep.params;
     let v = prep.grid.voxel_nm;
     let margin = params.wall_margin_voxels as i64;
@@ -243,11 +268,19 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
     let n = its.len();
     let grid_hi = [prep.grid.dims[0] as i64, prep.grid.dims[1] as i64, prep.grid.dims[2] as i64];
     let mut moved = vec![false; n];
+    // Place of each part in the placement order.
+    let mut rank: Vec<usize> = (0..n).collect();
     let mut parent = geo.k;
     let start = ctl.elapsed();
     let top = |its: &[It]| its.iter().map(|i| i.t[2] + i.dims[2]).max().unwrap_or(0);
     // (cell size, build height gained) of the last completed level
     let mut last_gain: Option<(i64, i64)> = None;
+    // Sideways moves run once: on the first level, or if its grid would be
+    // too large on the packing cells themselves, before any slide.
+    let lateral_at = if lateral { chain.first().copied().into_iter().chain([geo.k]).find(|&m| lateral_fits(prep, &its, m)) } else { None };
+    if lateral_at == Some(geo.k) {
+        lateral_level(prep, &mut its, &mut rank, geo.k, &rule.coarse_element(geo.k), hull, &|| ctl.cancelled() || ctl.elapsed() > deadline_s);
+    }
     'levels: for (li, &m) in chain.iter().enumerate() {
         // The slack a level can recover shrinks in proportion to its cell
         // size. Stop when the next level's predicted gain is negligible.
@@ -295,7 +328,7 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
                 // leaves sideways and was placed later.
                 let mut barred = false;
                 for (bi, b) in its.iter().enumerate() {
-                    if bi <= ai || b.esc == 0 || b.esc == 5 {
+                    if rank[bi] <= rank[ai] || b.esc == 0 || b.esc == 5 {
                         continue;
                     }
                     let (mut blo, mut bhi) = (b.t, [b.t[0] + b.dims[0], b.t[1] + b.dims[1], b.t[2] + b.dims[2]]);
@@ -405,12 +438,18 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
             }
             if oi % 8 == 0 {
                 let frac = (li as f32 + oi as f32 / n.max(1) as f32) / chain.len().max(1) as f32;
+                // With sideways moves on, this function runs twice.
+                let frac = if params.tuning.lateral_refine { (frac + lateral as u8 as f32) / 2.0 } else { frac };
                 let h = its.iter().map(|i| i.t[2] + i.dims[2]).max().unwrap_or(0);
                 ctl.report(Stage::Refine, 0.7 + 0.22 * frac, &format!("Tightening gaps ({} µm steps)", m * v / 1000), n, prep.grid.vox_to_mm(h), 0.0, 0);
             }
         }
-        stats.finest_level_voxels = m;
+        // Gain of the slides alone: it predicts what finer slides can add.
         last_gain = Some((m, height_before - top(&its)));
+        if lateral_at == Some(m) {
+            lateral_level(prep, &mut its, &mut rank, m, &elem, hull, &|| ctl.cancelled() || ctl.elapsed() > deadline_s);
+        }
+        stats.finest_level_voxels = m;
         parent = m;
     }
     let _ = start;
@@ -418,9 +457,82 @@ pub fn run(prep: &Prepared, geo: &Geometry, items: Vec<RItem>, ctl: &Control, de
     let placements = items
         .iter()
         .zip(&its)
-        .map(|(r, it)| Placement { translation: [it.t[0] as i32, it.t[1] as i32, it.t[2] as i32], ..r.placement })
+        .map(|(r, it)| Placement { translation: [it.t[0] as i32, it.t[1] as i32, it.t[2] as i32], rotation: it.rot, ..r.placement })
         .collect();
     (placements, stats)
+}
+
+/// May `lateral_level` run on cells of `m` voxels within its memory bound?
+fn lateral_fits(prep: &Prepared, its: &[It], m: i64) -> bool {
+    let margin = prep.params.wall_margin_voxels as i64;
+    let usable = [0, 1, 2].map(|a| prep.grid.dims[a] as i64 - 2 * margin);
+    let height = its.iter().map(|i| i.t[2] + i.dims[2]).max().unwrap_or(0) - margin;
+    let shapes: BTreeMap<(u32, u16), [i64; 3]> = its.iter().map(|i| ((i.part, i.rot), i.dims)).collect();
+    crate::lateral::level_fits(m, usable, height, &shapes.into_values().collect::<Vec<_>>())
+}
+
+/// Moves in any direction on the lattice of `m` voxels (see `lateral.rs`).
+fn lateral_level(prep: &Prepared, its: &mut [It], rank: &mut Vec<usize>, m: i64, elem: &CoarseElement, hull: bool, stop: &dyn Fn() -> bool) {
+    use crate::lateral::{Bodies, Body, Item, Pose, Scene, SHAPE_BYTES};
+    let margin = prep.params.wall_margin_voxels as i64;
+    let usable = [0, 1, 2].map(|a| prep.grid.dims[a] as i64 - 2 * margin);
+    let keys: Vec<((u32, u16), Arc<Solid>)> = its.iter().map(|i| ((i.part, i.rot), i.solid.clone())).collect();
+    let bodies = Bodies::build(&keys, hull, m * prep.grid.voxel_nm);
+    let items: Vec<Item> = its
+        .iter()
+        .map(|i| {
+            let body = bodies.get((i.part, i.rot));
+            Item { part: i.part, rot: i.rot, cells: body.mask.count(), body, p: i.t.map(|t| (t - margin) / m), esc: i.esc, vox: i.dims }
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..its.len()).collect();
+    order.sort_by_key(|&i| rank[i]);
+    let mut sc = Scene { items, order, rank: rank.clone(), m, usable, elem, keep: Bits3::new([0; 3]) };
+    let up = |v: i64| (v + m - 1) / m;
+    sc.keep = Bits3::new([up(usable[0]) as usize, up(usable[1]) as usize, up(sc.height()) as usize]);
+    sc.build_keep();
+    // No layout can be lower than its tallest part laid down flat.
+    let floor = its.iter().map(|i| prep.fits[i.part as usize].iter().map(|f| f.1[2] as i64).min().unwrap_or(0)).max().unwrap_or(0);
+    let cell_nm = m * prep.grid.voxel_nm;
+    // Orientations of the parts looked at so far, cleared when over budget
+    // (they are rebuilt on demand, so the budget cannot change a result).
+    let mut memo: (u64, HashMap<u32, Arc<Vec<Pose>>>) = (0, HashMap::new());
+    let mut poses = |part: u32| -> Arc<Vec<Pose>> {
+        if let Some(p) = memo.1.get(&part) {
+            return p.clone();
+        }
+        // As many of the part's orientations as the budget holds.
+        let mut bytes = 0u64;
+        let fits: Vec<(u16, [i32; 3])> = prep.fits[part as usize]
+            .iter()
+            .copied()
+            .take_while(|f| {
+                bytes += crate::lateral::body_bytes(f.1.map(|d| (d as i64 + m - 1) / m));
+                bytes <= SHAPE_BYTES
+            })
+            .collect();
+        let bytes = bytes.min(SHAPE_BYTES);
+        if memo.0 + bytes > SHAPE_BYTES {
+            memo = (0, HashMap::new());
+        }
+        let mesh = &prep.job.parts[part as usize].mesh;
+        let out: Arc<Vec<Pose>> =
+            Arc::new(fits.par_iter().map(|&(rot, d)| Pose::new(rot, d.map(|x| x as i64), Arc::new(Body::new(&Solid::new(mesh, rot), hull, cell_nm)))).collect());
+        memo.0 += bytes;
+        memo.1.insert(part, out.clone());
+        out
+    };
+    crate::lateral::improve(&mut sc, floor, prep.params.tuning.lateral_rounds, prep.params.seed, &mut poses, stop);
+    for (i, s) in its.iter_mut().zip(&sc.items) {
+        i.t = s.p.map(|p| p * m + margin);
+        i.esc = s.esc;
+        if i.rot != s.rot {
+            i.rot = s.rot;
+            i.dims = s.vox;
+            i.solid = prep.cache.solid(&prep.job.parts[i.part as usize], i.rot);
+        }
+    }
+    *rank = sc.rank;
 }
 
 #[cfg(test)]
