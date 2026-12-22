@@ -113,7 +113,7 @@ fn cancelling_during_the_attempt_returns_a_valid_partial_layout() {
 
 #[test]
 fn records_written_before_the_switch_existed_still_load() {
-    let p = params([50.0; 3], false);
+    let p = Params::from_profile(&PrinterProfile::builtin());
     let mut v = serde_json::to_value(&p).unwrap();
     let t = v["tuning"].as_object_mut().unwrap();
     assert!(t.remove("adaptive_grid").is_some() && t.remove("probe_cells_target").is_some());
