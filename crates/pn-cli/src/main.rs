@@ -18,7 +18,7 @@ USAGE
   pnest replay MANIFEST               nest again from a manifest and compare with its layout
   pnest generate [options]            write random parts to disk (--preset, --count, --seed, --build, --out, --format stl|3mf)
   pnest bench [--set S] [--repeat N] [--out DIR] [--label L]
-                                      run benchmark scenarios (sets: small, reference, stress, scenarios, presets, tuning, heldout, all)
+                                      run benchmark scenarios (sets: small, reference, stress, scenarios, presets, tuning, heldout, thousands-tuning, thousands, all)
   pnest selftest [--json]             generate, nest, verify and export a small seeded job and compare with the expected result
   pnest info                          show the detected hardware and defaults
   pnest help
