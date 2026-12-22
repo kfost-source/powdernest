@@ -96,6 +96,12 @@ pub struct SearchTuning {
     /// (0 = always refine down to single print voxels). Levels that are
     /// cheap to run are never skipped.
     pub refine_min_gain: f32,
+    /// Choose the packing grid per job: try a coarse grid first and keep its
+    /// layout if every part is placed and the build is as low as the
+    /// tallest part allows; otherwise pack on the planned grid.
+    pub adaptive_grid: bool,
+    /// Target number of packing cells for that first, coarse grid.
+    pub probe_cells_target: u64,
 }
 
 impl Default for SearchTuning {
@@ -123,6 +129,8 @@ impl Default for SearchTuning {
             restart_search: false,
             fit_work_to_budget: true,
             refine_min_gain: 0.002,
+            adaptive_grid: false,
+            probe_cells_target: 1_000_000,
         }
     }
 }
@@ -155,6 +163,8 @@ impl SearchTuning {
             "restart_search" => self.restart_search = p(name, value)?,
             "fit_work_to_budget" => self.fit_work_to_budget = p(name, value)?,
             "refine_min_gain" => self.refine_min_gain = p(name, value)?,
+            "adaptive_grid" => self.adaptive_grid = p(name, value)?,
+            "probe_cells_target" => self.probe_cells_target = p(name, value)?,
             _ => return Err(format!("--tune: unknown name '{name}'")),
         }
         Ok(())

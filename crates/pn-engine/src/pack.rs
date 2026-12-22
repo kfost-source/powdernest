@@ -20,6 +20,7 @@
 
 use crate::bits::Bits3;
 use crate::fft::{good_size, Fft3};
+use crate::grid_choice::FloorGoal;
 use crate::pipeline::{Control, PackResult, Stage, StopReason};
 use crate::prep::Prepared;
 use crate::rule::{CoarseElement, LinearDiagonalRule, SpacingRule};
@@ -370,6 +371,8 @@ type SpecCache = (usize, HashMap<(u64, [usize; 3]), Arc<Vec<Complex32>>>);
 
 struct Ctx {
     geo: Geometry,
+    /// Placements may not rise above this many cells.
+    zcap: usize,
     plans: Mutex<HashMap<[usize; 3], Arc<Fft3>>>,
     mask_specs: Mutex<SpecCache>,
     bufs: Mutex<Vec<Bufs>>,
@@ -616,7 +619,7 @@ fn candidates(st: &State, cands: &[Arc<CPart>], ctx: &Ctx, noise: Option<(u64, f
     }
     let r = cands[fitting[0]].r;
     let pzmax = fitting.iter().map(|&i| cands[i].dims[2]).max().unwrap();
-    let zs = (htop + r + 1 + pzmax).min(g[2]);
+    let zs = (htop + r + 1 + pzmax).min(ctx.zcap);
     let nf = [good_size(g[0]), good_size(g[1]), good_size(zs)];
     let fft = ctx.plan(nf);
 
@@ -895,12 +898,23 @@ fn plan_work(prep: &Prepared) -> Params {
 }
 
 pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
-    let t_pack = Instant::now();
     let planned = plan_work(prep);
-    let params = &planned;
+    if planned.tuning.adaptive_grid {
+        return crate::grid_choice::run(prep, ctl, &planned);
+    }
+    run_planned(prep, ctl, &planned, None)
+}
+
+/// Pack on the grid `params` ask for. With a `goal` (a height no complete
+/// layout can beat) the search ends as soon as every part is placed and no
+/// packing cell above it is used.
+pub fn run_planned(prep: &Prepared, ctl: &Control, params: &Params, goal: Option<FloorGoal>) -> PackResult {
+    let t_pack = Instant::now();
     let geo = choose_geometry(params);
     let rule = LinearDiagonalRule { gap_linear: params.gap_linear_voxels as i64, gap_diagonal: params.gap_diagonal_voxels as i64 };
     let elem = rule.coarse_element(geo.k);
+    let goal_cells = goal.map(|g| ((g.height - geo.origin + geo.k - 1) / geo.k) as usize);
+    let only_floor = goal.filter(|g| g.or_nothing).map(|g| g.height - geo.origin);
     ctl.report(Stage::Prepare, 0.02, "Voxelizing parts on the packing grid", 0, 0.0, 0.0, 0);
 
     // Orientation masks for every part, deduplicated by content.
@@ -911,7 +925,10 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
         .enumerate()
         .map(|(pi, part)| {
             let mut out: Vec<Arc<CPart>> = Vec::new();
-            for &(rot, _) in &prep.fits[pi] {
+            for &(rot, size) in &prep.fits[pi] {
+                if only_floor.is_some_and(|h| size[2] as i64 > h) {
+                    continue;
+                }
                 let mask = prep.cache.grid_as(part, rot, geo.cell_nm, !params.nest_in_concavities);
                 if (0..3).any(|a| mask.dims[a] > geo.g[a]) {
                     continue;
@@ -931,6 +948,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
         plans: Mutex::new(HashMap::new()),
         mask_specs: Mutex::new((0, HashMap::new())),
         bufs: Mutex::new(Vec::new()),
+        zcap: if only_floor.is_some() { goal_cells.unwrap_or(geo.g[2]).min(geo.g[2]) } else { geo.g[2] },
         p_height: params.tuning.height_weight * geo.g[2] as f32,
         w_growth: params.tuning.growth_weight,
         dmax: params.tuning.distance_cap.max(1),
@@ -1001,6 +1019,12 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
                 n += 1; // defensive: place_batch always advances unless stopped
             }
             n += done;
+            if only_floor.is_some() && !reasons.is_empty() {
+                for &rest in &order[n..] {
+                    reasons.insert(rest, UnplacedReason::NotAttempted);
+                }
+                return (st, reasons, true);
+            }
             if let Some((f0, f1, msg, round)) = report {
                 let (placed, h, dens) = live(&st);
                 ctl.report(Stage::Pack, f0 + (f1 - f0) * n as f32 / total as f32, msg, placed, h, dens, round);
@@ -1008,20 +1032,28 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
         }
         (st, reasons, false)
     };
-    let (mut st, mut reasons, interrupted) = construct(&order, None, construct_deadline, Some((0.05, 0.5, "Placing parts", 0)));
+    let (mut st, mut reasons, interrupted) = construct(&order, None, construct_deadline, Some(if only_floor.is_some() { (0.02, 0.05, "Trying a coarse packing grid", 0) } else { (0.05, 0.5, "Placing parts", 0) }));
     if interrupted {
         stop = if ctl.cancelled() { StopReason::Cancelled } else { StopReason::TimeBudget };
     }
     rounds += 1;
 
+    // Every part is placed and the build is no taller, in packing cells,
+    // than the goal: the search has nothing left to lower.
+    let at_floor = |st: &State| goal_cells.is_some_and(|c| st.placed.len() == order.len() && st.height() <= c);
+
     // ---- search by restarts ------------------------------------------------------
     // Rebuild the whole layout with the part order and the scores perturbed,
     // and keep the result if it is better. Stops when it stalls.
-    if !interrupted && params.tuning.search && params.tuning.restart_search && order.len() > 1 {
+    if !interrupted && params.tuning.search && params.tuning.restart_search && only_floor.is_none() && order.len() > 1 {
         let mut best = Objective::of(&st, prep);
         let mut stall = 0u32;
         let mut round = 0u32;
         loop {
+            if at_floor(&st) {
+                stop = StopReason::HeightFloor;
+                break;
+            }
             if stall >= params.tuning.stall_rounds {
                 stop = StopReason::Converged;
                 break;
@@ -1080,6 +1112,10 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
         let mut stall = 0u32;
         let mut round = 0u32;
         loop {
+            if at_floor(&st) {
+                stop = StopReason::HeightFloor;
+                break;
+            }
             if stall >= params.tuning.stall_rounds {
                 stop = StopReason::Converged;
                 break;
@@ -1197,7 +1233,7 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
             }
         })
         .collect();
-    let placements: Vec<Placement> = if params.tuning.refine && !ctl.cancelled() {
+    let placements: Vec<Placement> = if params.tuning.refine && !ctl.cancelled() && !(only_floor.is_some() && interrupted) {
         crate::refine::run(prep, &ctx.geo, items, ctl, params.time_budget_s * 0.95).0
     } else {
         items.into_iter().map(|i| i.placement).collect()
@@ -1229,5 +1265,5 @@ pub fn run(prep: &Prepared, ctl: &Control) -> PackResult {
             });
         }
     }
-    PackResult { layout, rounds, stop_reason: stop, pack_seconds, refine_seconds }
+    PackResult { layout, rounds, stop_reason: stop, pack_seconds, refine_seconds, grid: None }
 }

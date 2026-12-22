@@ -361,6 +361,9 @@ pub fn print_summary(out: &pn_engine::NestOutcome, job: &Job) {
         println!("                  {}: {}", v.check, v.message);
     }
     println!("Search            {} round(s), {}", m.search_rounds, out.stop_reason.describe());
+    if let Some(g) = &m.packing_grid {
+        println!("Packing grid      {:.2} mm cells, {}", out.grid.vox_to_mm(g.cell_voxels), g.reason);
+    }
     println!(
         "Time              {:.2} s total (prepare {:.2}, pack {:.2}, refine {:.2}, verify {:.2})",
         m.seconds.total, m.seconds.prepare, m.seconds.pack, m.seconds.refine, m.seconds.verify

@@ -1,5 +1,6 @@
 //! Run metrics, defined exactly as in the brief.
 
+use crate::grid_choice::GridChoice;
 use crate::prep::Prepared;
 use crate::shapes::{rotated_extent, voxel_dims};
 use pn_model::Layout;
@@ -57,6 +58,9 @@ pub struct Metrics {
     pub threads: usize,
     pub search_rounds: u32,
     pub stop_reason: String,
+    /// The packing grid and why it was chosen (`adaptive_grid` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packing_grid: Option<GridChoice>,
 }
 
 /// Geometry metrics of a layout (timings and energy are filled in by the

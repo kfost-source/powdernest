@@ -759,12 +759,14 @@ impl App {
                 let why = match out.stop_reason {
                     pn_engine::StopReason::SinglePass => "single pass",
                     pn_engine::StopReason::Converged => "stopped early: converged",
+                    pn_engine::StopReason::HeightFloor => "stopped early: lowest possible height",
                     pn_engine::StopReason::RoundLimit => "round limit reached",
                     pn_engine::StopReason::TimeBudget => "time budget reached",
                     pn_engine::StopReason::Cancelled => "cancelled",
                 };
                 let rounds = format!("{} round{}", m.search_rounds, if m.search_rounds == 1 { "" } else { "s" });
-                kv_short(ui, "Search", format!("{rounds}, {why}"), rounds);
+                let cells = m.packing_grid.as_ref().map(|g| format!(", {:.2} mm cells", out.grid.vox_to_mm(g.cell_voxels))).unwrap_or_default();
+                kv_short(ui, "Search", format!("{rounds}, {why}{cells}"), rounds);
             });
             // 4: selection, unplaced parts, parameters
             let ui = &mut cols[3];
