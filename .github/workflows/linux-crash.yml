@@ -15,19 +15,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdb
-      - run: cargo test --release --locked -p pn-engine --test pipeline --no-run
       - run: cargo test --release --locked -p pn-sys --lib --no-run
       - name: Trace
         run: |
-          note() { python3 -c 'import sys; print("::error title="+sys.argv[1]+"::"+sys.stdin.read()[-3500:].replace("%","%25").replace("\r","").replace("\n","%0A"))' "$1"; }
-          lscpu | head -20 | note cpu
-          bin=$(find target/release -type f -executable -name 'pipeline-*' | head -1)
+          set +e
+          note() { python3 -c 'import sys; print("::error title="+sys.argv[1]+"::"+sys.stdin.read()[-3800:].replace("%","%25").replace("\r","").replace("\n","%0A"))' "$1"; }
           sys=$(find target/release -type f -executable -name 'pn_sys-*' | head -1)
-          "$sys" 2>&1 | tail -40 | note pn-sys
-          for t in $("$bin" --list 2>/dev/null | sed -n 's/: test$//p'); do
-            timeout 200 "$bin" --exact "$t" > out.txt 2>&1; code=$?
-            { echo "$t exit $code"; [ $code = 0 ] || tail -5 out.txt; } >> each.txt
-          done
-          note each < each.txt
-          gdb -batch -ex run -ex 'bt 40' -ex 'info registers rip rsp' -ex 'x/3i $rip' -ex 'info sharedlibrary' "$bin" > gdb.txt 2>&1 || true
+          gdb -batch -ex run -ex 'bt 30' -ex 'info registers rip rsp rdi' -ex 'x/3i $rip' --args "$sys" --test-threads 1 > gdb.txt 2>&1
           grep -vE '^\[(New|Thread|Switching)' gdb.txt | note trace
+          { ldconfig -p | grep -iE 'nvidia|cuda'; find / -name 'libnvidia-ml*' -not -path '/proc/*' 2>/dev/null; ls /sys/class/powercap; cat /sys/devices/system/cpu/online; ls /sys/devices/system/cpu/cpu0; ldd "$sys"; } 2>&1 | note system
+          exit 0
